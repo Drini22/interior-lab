@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Interior Lab · Planet inference</title>
+<script>
+// The address of an earlier release, or one this site does not have: the current page, with the query and the fragment kept.
+(function () {
+  var path = location.pathname, at = path.indexOf('/_app/');
+  var root = at >= 0 ? path.slice(0, at + 1) : /\.github\.io$/.test(location.hostname) ? '/' + path.split('/')[1] + '/' : '/';
+  if (path !== root) location.replace(root + location.search + location.hash);
+})();
+</script>
+</head>
+<body><p>This address is no longer in use. <a href="./">Open Interior Lab</a></p></body>
+</html>
