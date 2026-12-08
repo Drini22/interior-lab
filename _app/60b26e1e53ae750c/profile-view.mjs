@@ -222,6 +222,10 @@ export class InteriorProfiles {
     if (m.scope === 'selected' && (!hasSelection(this.view) || m.revision !== this.view.revision))
       return;
     if (m.type === 'portrait-example') {
+      // The example of a new run comes twice: first its draw alone, then with its layers and temperatures. The planet kept
+      // from the measurements before stays until the second, so the card neither reports loading nor shows the exterior
+      // in between.
+      if (this.stale?.example && !m.portrait) return;
       this.example = m;
       if (this.stale) this.stale.example = false;
       this.schedule();

@@ -2142,7 +2142,11 @@ body:not(.with-original) .original-key { display: none; }
 }
 
 /* An edit of the measurements: what is shown of the measurements before stays in place, dimmed, until its successor arrives. */
-.portrait-stage canvas, .radius-figure canvas { transition: opacity .18s ease; }
-.portrait-stage.stale canvas { opacity: .55; }
-.radius-figure.stale canvas { opacity: .5; pointer-events: none; }
+.portrait-stage canvas, .radius-figure canvas { transition: opacity .15s ease; }
+/* Dimmed only when the successor takes longer than a moment: a short update swaps the picture without a pulse. */
+.portrait-stage.stale canvas { opacity: .55; transition: opacity .2s ease .35s; }
+.radius-figure.stale canvas { opacity: .5; pointer-events: none; transition: opacity .2s ease .35s; }
 @media (prefers-reduced-motion: reduce) { .portrait-stage canvas, .radius-figure canvas { transition: none; } }
+/* The share of the run that is done keeps its place when there is none to show, so the header does not move. */
+#cpu-percent { display: inline-block; min-width: 3.6ch; text-align: right; }
+#cpu-percent[hidden] { display: inline-block; visibility: hidden; }
