@@ -422,7 +422,8 @@ async function runSystem(job) {
   for (const lane of previousLanes) if (!lanes.includes(lane)) lane('release', {}).catch(() => {});
   previousLanes = lanes;
   await Promise.all(lanes.map((lane) => lane('beginSystem', { members })));
-  const stars = systemBudgets[budget],
+  // A run that follows a moving knob asks for fewer shared stars than its budget (``job.stars``).
+  const stars = job.stars ?? systemBudgets[budget],
     chunk = 128,
     blocks = [];
   for (let first = 0; first < stars; first += chunk * lanes.length) {

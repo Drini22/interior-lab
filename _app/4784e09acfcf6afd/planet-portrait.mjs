@@ -31,6 +31,10 @@ export class PlanetPortrait {
     write($('portrait-name'), name);
   }
   update(panel) {
+    // After an edit of the same planet its picture stays, dimmed, until the example of the new run arrives.
+    const kept = !!panel.stale?.example && !!this.scene;
+    this.stage.classList.toggle('stale', kept);
+    if (kept) return;
     const selected = panel.drawId != null;
     const record = selected ? panel.planet : panel.example;
     const drawId = selected ? panel.drawId : record?.drawId;
@@ -99,7 +103,8 @@ export class PlanetPortrait {
   }
   invalidate() {
     this.version++;
-    this.canvas.style.visibility = 'hidden';
+    // A planet already on screen stays until its successor is rendered; an empty stage hides the canvas.
+    if (!this.scene) this.canvas.style.visibility = 'hidden';
     this.render();
   }
   async pixels(job) {

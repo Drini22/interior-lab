@@ -51,14 +51,19 @@ export class InteriorProfiles {
   post(type, data = {}) {
     this.worker?.postMessage({ type, id: this.id, ...data });
   }
-  reset(message) {
+  // ``keep``: an edit of the same planet. Its profiles and its picture stay on screen, marked as those of the measurements
+  // before, until the first ones of the new run arrive; the zoom of the viewer stays too.
+  reset(message, keep = false) {
     this.id = null;
     this.view = null;
     this.ready = false;
     this.dragging = false;
     this.message = message;
-    this.full = this.selected = this.planet = this.pendingPick = this.raw = null;
-    this.example = this.inspectedCoordinates = this.inspectedStarTemperature = null;
+    keep &&= !!(this.full || this.example);
+    this.stale = keep ? { full: !!this.full, selected: !!this.selected, example: !!this.example } : null;
+    if (!keep) this.full = this.selected = this.example = null;
+    this.planet = this.pendingPick = this.raw = null;
+    this.inspectedCoordinates = this.inspectedStarTemperature = null;
     this.drawId = null;
     this.progress = {};
     this.errors = {};
@@ -66,9 +71,17 @@ export class InteriorProfiles {
     cancelAnimationFrame(this.viewFrame);
     this.viewFrame = 0;
     this.post('reset', { view: null });
-    this.chart.resetViewport();
+    if (!keep) this.chart.resetViewport();
     this.chart.pickFeedback = null;
     this.schedule();
+  }
+  // What was kept of the measurements before has no successor: the new run failed or has nothing to show.
+  dropStale() {
+    if (!this.stale) return;
+    if (this.stale.full) this.full = null;
+    if (this.stale.selected) this.selected = null;
+    if (this.stale.example) this.example = null;
+    this.stale = null;
   }
   start(id, view) {
     this.id = id;
@@ -83,6 +96,7 @@ export class InteriorProfiles {
       worker = new Worker(new URL('./joint-worker.mjs', import.meta.url), { type: 'module' });
     } catch (error) {
       this.errors.base = error.message || 'Profile worker unavailable.';
+      this.dropStale();
       this.schedule();
       return;
     }
@@ -93,6 +107,7 @@ export class InteriorProfiles {
     worker.onerror = (e) => {
       if (worker !== this.worker) return;
       this.errors.base = e.message || 'Interior profile worker unavailable.';
+      this.dropStale();
       this.progress = {};
       this.pendingPick = null;
       worker.terminate();
@@ -208,6 +223,7 @@ export class InteriorProfiles {
       return;
     if (m.type === 'portrait-example') {
       this.example = m;
+      if (this.stale) this.stale.example = false;
       this.schedule();
       return;
     }
@@ -226,6 +242,14 @@ export class InteriorProfiles {
       if (!m.preview && !this.progress[m.scope]?.phase) delete this.progress[m.scope];
       if (m.scope === 'base') this.full = m;
       else this.selected = m;
+      if (this.stale) {
+        this.stale[m.scope === 'base' ? 'full' : 'selected'] = false;
+        // No profile for the new measurements: the planet shown before does not stand for them.
+        if (m.scope === 'base' && !m.preview && (m.error || !m.structures?.length) && this.stale.example) {
+          this.example = null;
+          this.stale.example = false;
+        }
+      }
       if (m.error) this.errors[m.scope] = m.error;
       else delete this.errors[m.scope];
     } else if (m.type === 'progress') {
@@ -234,6 +258,7 @@ export class InteriorProfiles {
     } else if (m.type === 'failure') {
       this.errors[m.scope] = m.error;
       delete this.progress[m.scope];
+      this.dropStale();
     } else if (m.type === 'planet') {
       if (m.key !== key || m.drawId !== this.drawId) return;
       this.planet = m;
@@ -298,6 +323,7 @@ export class InteriorProfiles {
     $('radius-full-n').textContent = label(full);
     $('radius-selected-n').textContent = label(sub);
     this.figure.classList.toggle('has-selection', active);
+    this.figure.classList.toggle('stale', !!(this.stale?.full || this.stale?.selected));
     let note;
     if (error) note = error;
     else if (!this.ready) note = this.message || 'Waiting for posterior draws…';

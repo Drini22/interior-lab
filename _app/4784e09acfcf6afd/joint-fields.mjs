@@ -1,5 +1,6 @@
 // The adaptive P18 model returns its native mass and radius grids for each draw.
 import { profileColumns, storeColumn, weightedProfileColumn } from './profile-bands.mjs';
+import { loadProfileModel, openProfileEngine, recordBytes } from './profile-engine.mjs';
 
 export const jointModel = 'p18-monotone-recycled-atmosphere';
 export const quantities = {
@@ -14,7 +15,6 @@ export const fieldNames = Object.keys(quantities);
 export const axesKey = (mode) =>
   [mode.inverse ? 'radius' : 'mass', +mode.massFraction, +mode.radiusFraction].join('/');
 export const jointKey = (mode) => mode.field + '/' + axesKey(mode);
-const recordBytes = 30008;
 const first = (field) => (field === 'tau' ? 500 : 0);
 
 function upper(a, x, lo = 0, hi = a.length) {
@@ -133,49 +133,91 @@ export function portraitProfile(p) {
 
 const unavailable = 'The interior profile model could not be loaded. Please try again.';
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
-let engine;
-// The P18 profile model runs here, in the browser: profiles.wasm is the model's own networks and routines with the
-// physics that corrects their first guess, and profiles.bin.gz holds its tables and weights. Nothing is sent anywhere.
-async function loadEngine() {
-  const load = async (path) => {
-    const response = await fetch(new URL(path, import.meta.url));
-    if (!response.ok) throw Error();
-    return response.arrayBuffer();
+// The profile model runs in the browser (profile-engine.mjs). A few engines in workers of their own share the planets of
+// a request; where a worker cannot start another worker, one engine runs here.
+const laneCount = () =>
+  typeof Worker === 'undefined' ? 0 : Math.max(0, Math.min(4, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
+function openLane(model) {
+  const worker = new Worker(new URL('./profile-engine-worker.mjs', import.meta.url), { type: 'module' });
+  const waiting = [];
+  const ready = new Promise((resolve, reject) => {
+    worker.onmessage = ({ data: m }) => {
+      if (m.ready) resolve();
+      else if (m.failed) reject(Error(m.failed));
+      else waiting.shift()?.resolve(m.records);
+    };
+    worker.onerror = (e) => {
+      const error = Error(e.message || 'The profile engine stopped.');
+      reject(error);
+      for (const job of waiting.splice(0)) job.reject(error);
+    };
+  });
+  const data = model.data.slice();
+  worker.postMessage({ model: { module: model.module, data } }, [data.buffer]);
+  return {
+    ready,
+    close: () => worker.terminate(),
+    run: (rows) =>
+      new Promise((resolve, reject) => {
+        waiting.push({ resolve, reject });
+        worker.postMessage({ rows }, [rows.buffer]);
+      }),
   };
-  const [code, stored] = await Promise.all([load('./profiles.wasm'), load('./data/profiles.bin.gz')]);
-  let data = new Uint8Array(stored);
-  if (data[0] === 0x1f && data[1] === 0x8b) {
-    // A host that declares the gzip encoding has already expanded the file.
-    const expanded = new Blob([stored]).stream().pipeThrough(new DecompressionStream('gzip'));
-    data = new Uint8Array(await new Response(expanded).arrayBuffer());
+}
+let engines;
+async function openEngines() {
+  const model = await loadProfileModel();
+  let lanes = [];
+  try {
+    lanes = Array.from({ length: laneCount() }, () => openLane(model));
+    await Promise.all(lanes.map((lane) => lane.ready));
+  } catch {
+    for (const lane of lanes) lane.close();
+    lanes = [];
   }
-  const { instance } = await WebAssembly.instantiate(code, {});
-  const w = instance.exports;
-  const at = w.p18_alloc(data.length);
-  new Uint8Array(w.memory.buffer, at, data.length).set(data);
-  if (w.p18_init(at, data.length) !== 0 || w.p18_record_bytes() !== recordBytes) throw Error();
-  return { w, input: w.p18_alloc(72), output: w.p18_alloc(recordBytes) };
+  return { lanes, local: lanes.length ? null : await openProfileEngine(model) };
 }
 export async function fetchFields(rows, signal) {
   let e;
   try {
-    e = await (engine ??= loadEngine());
+    e = await (engines ??= openEngines());
   } catch {
-    engine = undefined;
+    engines = undefined;
     throw Error(unavailable);
   }
   signal?.throwIfAborted();
   const records = new Uint8Array(recordBytes * rows.length);
-  for (let i = 0; i < rows.length; i++) {
-    if (i) {
-      // Between two planets the worker answers its messages, so a superseded request stops here.
-      await pause();
-      signal?.throwIfAborted();
+  if (e.lanes.length) {
+    const share = e.lanes.map(() => []);
+    rows.forEach((_, i) => share[i % share.length].push(i));
+    let parts;
+    try {
+      parts = await Promise.all(
+        share.map((indices, l) => {
+          if (!indices.length) return null;
+          const packed = new Float64Array(9 * indices.length);
+          indices.forEach((i, j) => packed.set(rows[i], 9 * j));
+          return e.lanes[l].run(packed);
+        }),
+      );
+    } catch {
+      for (const lane of e.lanes) lane.close();
+      engines = undefined;
+      throw Error(unavailable);
     }
-    new Float64Array(e.w.memory.buffer, e.input, 9).set(rows[i]);
-    e.w.p18_profile(e.input, e.output);
-    records.set(new Uint8Array(e.w.memory.buffer, e.output, recordBytes), i * recordBytes);
-  }
+    signal?.throwIfAborted();
+    share.forEach((indices, l) =>
+      indices.forEach((i, j) => records.set(parts[l].subarray(j * recordBytes, (j + 1) * recordBytes), i * recordBytes)),
+    );
+  } else
+    for (let i = 0; i < rows.length; i++) {
+      if (i) {
+        // Between two planets the worker answers its messages, so a superseded request stops here.
+        await pause();
+        signal?.throwIfAborted();
+      }
+      e.local(rows[i], records, i * recordBytes);
+    }
   return unpackFields(records.buffer, rows);
 }
 

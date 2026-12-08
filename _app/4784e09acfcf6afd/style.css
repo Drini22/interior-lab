@@ -2140,3 +2140,9 @@ body:not(.with-original) .original-key { display: none; }
   .planet-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name toggle" "plots plots"; }
   .planet-row:has(.matrix-toggle[aria-expanded='true']) { grid-template-areas: "name toggle" "correlation correlation" "plots plots"; }
 }
+
+/* An edit of the measurements: what is shown of the measurements before stays in place, dimmed, until its successor arrives. */
+.portrait-stage canvas, .radius-figure canvas { transition: opacity .18s ease; }
+.portrait-stage.stale canvas { opacity: .55; }
+.radius-figure.stale canvas { opacity: .5; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .portrait-stage canvas, .radius-figure canvas { transition: none; } }

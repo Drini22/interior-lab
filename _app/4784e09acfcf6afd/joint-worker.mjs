@@ -14,7 +14,7 @@ import { layerRecord, massDepth } from './profile-coordinates.mjs';
 const firstBudget = 512,
   autoBudget = 2048,
   maxBudget = 4096,
-  batchSize = 8;
+  batchSize = 16;
 const stale = Symbol('superseded');
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
 let run = null,

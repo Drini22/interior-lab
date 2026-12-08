@@ -1,7 +1,7 @@
 import { SystemView, wholeSystems, planetFields, starFields, measurements } from './system-view.mjs';
 import { fields, fromCase, parameters, temperature, validate } from './measurements.mjs';
 import { HOST, Posterior, variables, valueText, number } from './posterior.mjs';
-import { hostFields } from './system-posterior.mjs';
+import { hostFields, systemBudgets } from './system-posterior.mjs';
 import { CpuActivity } from './activity.mjs';
 import { setupMethod } from './method.mjs';
 import { OriginalComparison } from './original.mjs';
@@ -80,6 +80,24 @@ const measurementSliders = new Map();
 let customSequence = 0;
 let pendingRun = null,
   lastLaunch = -Infinity;
+// While a measurement knob moves, the posterior follows it. One run is in flight at a time; its picture is shown although a
+// newer value already waits, and that value is launched as soon as the picture is on screen. Slower work (the chosen budget,
+// interior profiles, the planet, the prior and the comparison) starts when the knob has rested or is released.
+const SETTLE_MS = 200, // rest of a knob before the full run
+  SHOW_MS = 45, // a run that is not complete by then shows what it has
+  PATIENT_MS = 400, // the same for the full run after the knob has rested
+  STALL_MS = 1500, // a run with no picture by then no longer holds back the next value
+  FOLLOW_MS = 70; // the length a run of several planets is given while a knob moves
+let live = false,
+  settleTimer = null,
+  flight = null,
+  held = null,
+  heldTimer = null,
+  systemRate = 0; // shared stars per millisecond of the last run of several planets
+// Several planets share their stars and have no first picture before the last star: while a knob moves, a run takes as
+// many stars as the last one made in FOLLOW_MS, between an eighth of the Explore budget and all of it.
+const followStars = () =>
+  Math.max(1024, Math.min(systemBudgets.explore, 128 * Math.round((systemRate * FOLLOW_MS) / 128) || 1024));
 let priorJob = null,
   stellarInputs;
 const COUNT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
@@ -456,14 +474,19 @@ function currentView() {
   return { revision: state.revision, filters: state.filters, brush: state.brush, member: plot?.member };
 }
 function launch() {
+  clearTimeout(timer);
   timer = null;
   if (!pendingRun) return;
   const job = pendingRun;
   pendingRun = null;
   lastLaunch = performance.now();
   state.requestedAt = job.requestedAt;
+  if (overview.joint) projection++;
   const id = ++state.id,
     view = currentView();
+  flight = { id, at: lastLaunch, shown: false, live: !!job.live, patient: !!job.patient };
+  clearTimeout(heldTimer);
+  held = null;
   const obs = job.obs ?? job.members[0].obs;
   stellarInputs = hostFields.map((_, i) => {
     const unit = i === 0 ? job.solarInJupiter : 1;
@@ -474,12 +497,12 @@ function launch() {
       high: obs[18 + i] / unit,
     };
   });
-  profiles.start(profileId(), view);
+  if (!job.live) profiles.start(profileId(), view);
   worker.postMessage({
     ...job,
     id,
     view,
-    profiles: true,
+    profiles: !job.live,
     member: plot?.member,
     context: overview.joint ? profileId() : undefined,
   });
@@ -554,14 +577,55 @@ function inputWarning(err, temp) {
   $('input-warning').hidden = !err && !zone;
   text('input-warning', err || zone);
 }
-function changed(immediate = false) {
+// The next value of a moving knob: at once when nothing is in flight or its picture is already shown, otherwise when that
+// picture arrives (showResult) or the run has taken too long to wait for.
+function pace() {
+  if (!pendingRun || timer != null) return;
+  const now = performance.now();
+  // After this task, so that values set together (a preset field and its error) make one run.
+  if (!flight || flight.shown || now - flight.at >= STALL_MS) {
+    timer = setTimeout(launch, 0);
+    return;
+  }
+  timer = setTimeout(() => {
+    timer = null;
+    pace();
+  }, Math.max(4, flight.at + STALL_MS - now));
+}
+// The knob rests: the full run of the measurements as they are now.
+function settle() {
+  clearTimeout(settleTimer);
+  settleTimer = null;
+  if (!live) return;
+  live = false;
+  changed(true, true);
+}
+function changed(immediate = false, keep = false) {
   if (!state.v) return;
   const requestedAt = performance.now();
-  activity.clearMetrics();
-  activity.set('prior', null);
-  activity.set('filter', null);
-  inspect(null);
-  updateReference();
+  // Only a measurement knob calls without ``immediate``: it is followed live.
+  const knob = !immediate;
+  if (knob) {
+    if (!live) {
+      live = true;
+      activity.clearMetrics();
+      activity.set('prior', null);
+      activity.set('filter', null);
+      inspect(null);
+      activity.sampling('Preparing sampler', 'busy');
+    }
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(settle, SETTLE_MS);
+  } else {
+    live = false;
+    clearTimeout(settleTimer);
+    settleTimer = null;
+    activity.clearMetrics();
+    activity.set('prior', null);
+    activity.set('filter', null);
+    inspect(null);
+    updateReference();
+  }
   Object.assign(overview.member, measurements(state.v, planetFields));
   const v = state.v,
     K = state.catalogue.constants,
@@ -590,31 +654,43 @@ function changed(immediate = false) {
     inputsValid,
   );
   state.finalSnapshot = false;
-  updateHistogramReference();
-  if (overview.joint) projection++;
+  if (!knob || err) updateHistogramReference();
   inputWarning(err, temp);
   $('budget').value = state.budget;
-  profiles.reset(
-    err ? 'Update the measurements to see interior profiles.' : 'Updating interior profiles…',
-  );
+  // The profiles and the planet of the measurements before stay on screen, marked as such, until the new ones arrive.
+  if (!knob || err)
+    profiles.reset(
+      err ? 'Update the measurements to see interior profiles.' : 'Updating interior profiles…',
+      keep && !err,
+    );
   if (err) {
+    live = false;
+    clearTimeout(settleTimer);
+    settleTimer = null;
     clearTimeout(timer);
     timer = null;
     pendingRun = null;
+    flight = null;
     worker.postMessage({ id: ++state.id, cancel: true });
     activity.sampling('Check inputs', 'error', null, err);
     clearPosterior(err);
     return;
   }
   if (!overview.base || !state.data?.n) clearPosterior('Computing posterior…');
-  else text('system-scope', 'Updating · showing the previous posterior');
-  activity.sampling('Preparing sampler', 'busy');
-  pendingRun = { obs, members, solarInJupiter: K.MSUN_MJUP, budget: state.budget, requestedAt };
-  if (immediate) {
-    clearTimeout(timer);
-    launch();
-  } else if (timer == null)
-    timer = setTimeout(launch, Math.max(0, 24 - (performance.now() - lastLaunch)));
+  else if (!knob && !keep) text('system-scope', 'Updating · showing the previous posterior');
+  if (!knob) activity.sampling('Preparing sampler', 'busy');
+  pendingRun = {
+    obs,
+    members,
+    solarInJupiter: K.MSUN_MJUP,
+    budget: knob ? 'explore' : state.budget,
+    stars: knob && members ? followStars() : undefined,
+    requestedAt,
+    live: knob,
+    patient: keep,
+  };
+  if (immediate) launch();
+  else pace();
 }
 function showSingleSelection(summary, weights) {
   const hosts = state.singleHosts;
@@ -626,7 +702,10 @@ function showSingleSelection(summary, weights) {
   overview.update(overview.base, selected, selectionSource());
 }
 function showResult(r) {
-  if (r.id !== state.id || pendingRun) return;
+  if (r.id !== state.id) return;
+  // While a knob moves on, the picture of the run in flight is still shown; everything else waits for the knob.
+  const following = !!pendingRun?.live && r.type === 'snapshot' && flight?.id === r.id;
+  if (pendingRun && !following) return;
   if (r.context != null && r.context !== profileId()) return;
   if (r.type === 'comparison-bins') return comparison.receive('current', r);
   if (r.type === 'prior-progress') {
@@ -711,6 +790,25 @@ function showResult(r) {
   }
   // A narrow likelihood can miss all of the first 128 stars and still have posterior support.
   if (!r.done && !r.base.weight && overview.base?.hosts) return;
+  const following_run = flight?.id === r.id && flight.live;
+  if (flight?.id === r.id && (flight.live || flight.patient) && !r.done && !r.heldShown) {
+    // A run that follows a knob shows one picture: the complete one if it comes within SHOW_MS, else what there is by then.
+    // The full run after the knob has rested replaces a picture of the same measurements, so it waits longer for its own.
+    const wait = flight.at + (flight.live ? SHOW_MS : PATIENT_MS) - performance.now();
+    if (wait > 0) {
+      if (!held) heldTimer = setTimeout(() => {
+        const picture = held;
+        held = null;
+        if (picture) showResult({ ...picture, heldShown: true });
+      }, wait);
+      held = r;
+      return;
+    }
+  }
+  if (held?.id === r.id) {
+    clearTimeout(heldTimer);
+    held = null;
+  }
   if (overview.dragging) {
     clearTimeout(displayFrame);
     displayFrame = setTimeout(() => showResult(r), 70);
@@ -776,21 +874,27 @@ function showResult(r) {
     : r.ess < r.target && state.budget !== 'atlas'
       ? 'Budget reached'
       : 'Complete';
+  // A run that follows a knob is not the answer yet: the full run comes when the knob rests.
+  const complete = r.done && !following_run;
   activity.sampling(
-    r.done ? finished : 'Sampling',
-    r.done ? (noSupport ? 'empty' : 'ready') : 'busy',
+    complete ? finished : 'Sampling',
+    complete ? (noSupport ? 'empty' : 'ready') : 'busy',
     r,
   );
   if (noSupport && !r.done) text('system-scope', 'Searching for supported host draws…');
 
   if (sameRevision) renderSelection(r.selection ?? r.base);
   else updateSelection();
-  updateHistogramReference();
-  if (r.done) {
+  if (!following_run) updateHistogramReference();
+  if (r.done) retriedSampler = false;
+  if (r.done && !following_run) {
     comparison.snapshot(worker, r, base, currentView());
-    retriedSampler = false;
     profiles.available(profileId());
   }
+  if (flight?.id === r.id) flight.shown = true;
+  if (overview.joint && r.done && r.stars && r.ms > 0) systemRate = r.stars / r.ms;
+  // The picture of this run is on screen: the value the knob has reached since is next.
+  if (pendingRun?.live) launch();
   if (r.done && state.chartTimedId !== r.id)
     requestAnimationFrame(() => {
       if (r.id === state.id && !pendingRun && state.chartTimedId !== r.id) {
@@ -1040,6 +1144,17 @@ function toggleAxes({ currentTarget: toggle }) {
   $('axes-toggle').setAttribute('aria-expanded', String(open && !host));
 }
 function events() {
+  // Releasing a knob, or committing a typed value, starts the full run without waiting for the rest period.
+  for (const type of ['pointerup', 'pointercancel', 'change'])
+    addEventListener(
+      type,
+      () => {
+        if (!live) return;
+        clearTimeout(settleTimer);
+        settleTimer = setTimeout(settle, 30);
+      },
+      true,
+    );
   document.addEventListener('appearancechange', () => {
     profiles.schedule();
     overview.redraw();
