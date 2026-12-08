@@ -99,7 +99,42 @@ let live = false,
 const followStars = () =>
   Math.max(1024, Math.min(systemBudgets.explore, 128 * Math.round((systemRate * FOLLOW_MS) / 128) || 1024));
 let priorJob = null,
+  lastPrior = null, // the prior last sampled for this system, with the axes it was binned on
   stellarInputs;
+// A histogram of equal bins on one pair of limits, put on another: each bin's weight spread evenly over its width.
+function rebinned(values, [lo0, hi0], [lo1, hi1]) {
+  const n = values.length,
+    out = new Float64Array(n),
+    w0 = (hi0 - lo0) / n,
+    w1 = (hi1 - lo1) / n;
+  if (lo0 === lo1 && hi0 === hi1) return values;
+  for (let i = 0; i < n; i++) {
+    const v = values[i];
+    if (!(v > 0)) continue;
+    const a = lo0 + i * w0,
+      b = a + w0;
+    const first = Math.max(0, Math.floor((a - lo1) / w1)),
+      last = Math.min(n - 1, Math.floor((b - lo1) / w1));
+    for (let k = first; k <= last; k++) {
+      const overlap = Math.min(b, lo1 + (k + 1) * w1) - Math.max(a, lo1 + k * w1);
+      if (overlap > 0) out[k] += (v * overlap) / w0;
+    }
+  }
+  return out;
+}
+// The prior sampled before, on the axes of the posterior now shown: what stays on screen until the prior of this run is
+// sampled. Null when it belongs to another system or other planets.
+function keptPrior() {
+  if (!lastPrior || lastPrior.system !== overview.system.id || !(overview.base?.hosts > 0)) return null;
+  const members = {};
+  for (const [key, summary] of Object.entries(overview.base.members)) {
+    const hist = lastPrior.histograms.members[key],
+      from = lastPrior.limits[key];
+    if (!hist || !from || !summary.limits) return null;
+    members[key] = hist.map((values, j) => rebinned(values, from[j], summary.limits[j]));
+  }
+  return { ...lastPrior.histograms, members };
+}
 const COUNT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 function inputNumber(x) {
   return Number.isFinite(x) ? String(Number(x.toPrecision(9))) : '';
@@ -723,7 +758,9 @@ function showResult(r) {
       'prior',
       r.error ? { state: 'error', label: 'Prior unavailable', detail: r.error } : null,
     );
-    priorJob = r;
+    priorJob = { ...r, limits: priorJob?.id === r.id ? priorJob.limits : null };
+    if (r.histograms && priorJob.limits)
+      lastPrior = { histograms: r.histograms, limits: priorJob.limits, system: overview.system.id };
     updateHistogramReference();
     return;
   }
@@ -886,7 +923,7 @@ function showResult(r) {
 
   if (sameRevision) renderSelection(r.selection ?? r.base);
   else updateSelection();
-  if (!following_run) updateHistogramReference();
+  updateHistogramReference();
   if (r.done) {
     retriedSampler = false;
     // The outline of the original measurements follows the knob too; the profiles wait for the full run.
@@ -916,29 +953,36 @@ function updateHistogramReference() {
   const enabled = overview.markers.prior || overview.markers.likelihood;
   const note = $('hist-comparison-note');
   note.hidden = !enabled;
+  // The prior is sampled for the full run only: a run that follows a knob shows the one sampled before.
   const ready =
-    state.finalSnapshot && state.displayedRun === state.id && !pendingRun && overview.base?.hosts > 0;
+    state.finalSnapshot &&
+    state.displayedRun === state.id &&
+    !pendingRun &&
+    !(flight?.id === state.id && flight.live) &&
+    overview.base?.hosts > 0;
   const current = ready && priorJob?.id === state.id ? priorJob : null;
-  overview.setPrior(enabled && ready ? stellarInputs : null, enabled ? current?.histograms : null);
+  // Until the prior of this run is there, the curves of the one before stay, on the axes of the posterior now shown.
+  const kept = enabled && !current?.histograms && !current?.error ? keptPrior() : null;
+  overview.setPrior(
+    enabled && (ready || kept) ? stellarInputs : null,
+    enabled ? (current?.histograms ?? kept) : null,
+  );
   $('host-comparison-note').hidden = !enabled;
   if (!enabled) {
     if (priorJob?.error) activity.set('prior', null);
     return;
   }
   if (!ready) {
-    note.textContent = 'The comparison needs posterior draws to set the histogram axes.';
+    if (!kept) note.textContent = 'The comparison needs posterior draws to set the histogram axes.';
     return;
   }
   if (!current) {
-    priorJob = { id: state.id };
+    const limits = Object.fromEntries(Object.entries(overview.base.members).map(([k, s]) => [k, s.limits]));
+    priorJob = { id: state.id, limits };
     activity.set('prior', { state: 'busy', label: 'Sampling prior' });
-    worker.postMessage({
-      type: 'histogram-prior',
-      id: state.id,
-      member: overview.focus,
-      limits: Object.fromEntries(Object.entries(overview.base.members).map(([k, s]) => [k, s.limits])),
-    });
+    worker.postMessage({ type: 'histogram-prior', id: state.id, member: overview.focus, limits });
   }
+  if (kept) return; // the note of the curves on screen stays until their successors arrive
   note.textContent = current?.error
     ? 'Prior unavailable. ' + current.error
     : !current?.histograms
