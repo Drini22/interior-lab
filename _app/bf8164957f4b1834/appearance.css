@@ -1,0 +1,238 @@
+/* The same scientific colours are used by plot canvases and their HTML legends. */
+:root {
+  --chart-field: #f3f6f4;
+  --chart-hist: #e9eeed;
+  --chart-strip: #f7f9f7;
+  --chart-grid: #dfe6e2;
+  --chart-text: #415650;
+  --chart-muted: #64736f;
+  --chart-low: #7463a2;
+  --chart-mid: #247f89;
+  --chart-high: #d68947;
+  --chart-unselected: #b5c0b9;
+  --chart-median: #174e43;
+  --chart-mean: #853f22;
+  --chart-interval: #855d16;
+  --chart-range: #a17627;
+  --chart-reference: #534966;
+  --chart-original: #983361;
+  --chart-outline: rgba(70, 85, 78, 0.55);
+  --chart-halo: rgba(255, 255, 255, 0.75);
+  --chart-brush: #155c59;
+  --chart-brush-fill: rgba(22, 95, 94, 0.11);
+  --chart-range-fill: rgba(213, 166, 67, 0.2);
+  --chart-inspection: #a94414;
+  --chart-inspection-fill: #fff4e9;
+  --chart-full: #206c60;
+  --chart-prior: #364e9a;
+  --chart-likelihood: #9b3e25;
+  --chart-selected: #76519a;
+  --chart-neutral: #77827e;
+  --chart-full-band: 39, 130, 103;
+  --chart-selected-band: 135, 90, 165;
+  --chart-neutral-band: 115, 128, 120;
+  --chart-planet: #b04d1a;
+  --chart-iron: #775735;
+  --chart-core: #926f61;
+  --chart-mantle: #cfaa79;
+  --chart-envelope: #3a9194;
+  --chart-full-fill: #d4e8de;
+  --chart-selected-fill: #decfe9;
+  --chart-neutral-fill: #e7ecea;
+  --chart-bell: #397c69;
+  --chart-bell-fill: #e7efeb;
+  --chart-bell-centre: #b0d2c4;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #101819;
+  --panel: #192324;
+  --faint: #1e2b2b;
+  --ink: #e7f0ed;
+  --muted: #aabcb7;
+  --sub: #c0d0ca;
+  --teal: #85d9c1;
+  --line: #364747;
+  --amber: #e9b179;
+  --chart-field: #142020;
+  --chart-hist: #1e2d2d;
+  --chart-strip: #1a2727;
+  --chart-grid: #334744;
+  --chart-text: #d8e5df;
+  --chart-muted: #acbfb8;
+  --chart-low: #ad96d4;
+  --chart-mid: #54b0b9;
+  --chart-high: #e6aa70;
+  --chart-unselected: #71827f;
+  --chart-median: #9cebd5;
+  --chart-mean: #ffad88;
+  --chart-interval: #efd081;
+  --chart-range: #d2b05d;
+  --chart-reference: #d9bbea;
+  --chart-original: #ffa4ca;
+  --chart-outline: #a9b9b6;
+  --chart-halo: rgba(13, 25, 25, 0.85);
+  --chart-brush: #8ce1d2;
+  --chart-brush-fill: rgba(96, 205, 181, 0.17);
+  --chart-range-fill: rgba(232, 190, 101, 0.17);
+  --chart-inspection: #ffa36d;
+  --chart-inspection-fill: #30211e;
+  --chart-full: #74d7b6;
+  --chart-prior: #adbcff;
+  --chart-likelihood: #ffae91;
+  --chart-selected: #d2a5ef;
+  --chart-neutral: #a1b1ab;
+  --chart-full-band: 83, 189, 153;
+  --chart-selected-band: 193, 144, 224;
+  --chart-neutral-band: 141, 158, 148;
+  --chart-planet: #ffa46d;
+  --chart-iron: #e0b48c;
+  --chart-core: #b58c7b;
+  --chart-mantle: #d7b582;
+  --chart-envelope: #58aeb2;
+  --chart-full-fill: #284a40;
+  --chart-selected-fill: #49374e;
+  --chart-neutral-fill: #344343;
+  --chart-bell: #85d0b5;
+  --chart-bell-fill: #243836;
+  --chart-bell-centre: #375e50;
+}
+.workspace-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: clamp(10px, 2vw, 24px);
+}
+.theme-switch {
+  color: var(--sub);
+}
+.theme-switch .switch-track {
+  background-color: #707e7a;
+}
+.theme-switch input:focus-visible + .switch-track {
+  outline-color: var(--teal);
+}
+@media (max-width: 720px) {
+  .workspace-actions {
+    gap: 8px;
+  }
+  .theme-caption {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .theme-switch {
+    min-width: 38px;
+  }
+  .theme-switch .switch-track::after {
+    background: radial-gradient(circle at 61% 34%, #f8fcfa 0 27%, transparent 29%),
+      radial-gradient(circle at 48% 51%, #415950 0 32%, transparent 34%), #f8fcfa;
+  }
+}
+[data-theme='dark'] :is(.top, .dialog-head, .dialog-actions, dialog) {
+  background-color: var(--panel);
+}
+[data-theme='dark'] .brand {
+  color: var(--ink);
+}
+[data-theme='dark'] nav .active {
+  color: var(--teal);
+  border-color: var(--teal);
+}
+[data-theme='dark'] :is(.engine-status.ready i, .status.ready::before) {
+  background: #73c39a;
+}
+[data-theme='dark'] .status.busy::before {
+  background: var(--amber);
+}
+[data-theme='dark'] :is(.outline, select, input[type='number'], input[type='text'], input:not([type])) {
+  color: var(--ink);
+  background-color: #202f2e;
+  border-color: #48605a;
+}
+[data-theme='dark'] select {
+  background-image: linear-gradient(45deg, transparent 50%, #acbfb6 50%),
+    linear-gradient(135deg, #acbfb6 50%, transparent 50%);
+}
+[data-theme='dark'] .primary {
+  color: #10251e;
+  background-color: var(--teal);
+  border-color: var(--teal);
+}
+[data-theme='dark'] .tools {
+  background: #131e1e;
+  border-color: var(--line);
+}
+[data-theme='dark'] .tools button {
+  color: var(--sub);
+}
+[data-theme='dark']
+  :is(
+    .tools button[aria-pressed='true'],
+    .profile-tile[aria-pressed='true'],
+    .system-member[aria-pressed='true'],
+    #field-scale[aria-pressed='true']
+  ) {
+  background: #254239;
+  border-color: #587f70;
+  color: #b8f0d9;
+}
+[data-theme='dark'] .measure-inputs > span {
+  color: var(--muted);
+}
+[data-theme='dark'] .center-track {
+  background: #486259;
+}
+[data-theme='dark'] .center-slider::-webkit-slider-thumb {
+  background: #86ceb3;
+  border-color: #14231e;
+  box-shadow: 0 0 0 1px #86ceb3;
+}
+[data-theme='dark'] .center-slider::-moz-range-thumb {
+  background: #86ceb3;
+  border-color: #14231e;
+  box-shadow: 0 0 0 1px #86ceb3;
+}
+[data-theme='dark'] .sigma-band {
+  background: #8bbca7;
+}
+[data-theme='dark'] .sigma-handle::after {
+  background: #315747;
+  border-color: #95c9b2;
+}
+[data-theme='dark']
+  :is(.sigma-handle:hover, .sigma-handle:focus-visible, .adjusting .sigma-handle)::after {
+  background: #4d7e67;
+}
+[data-theme='dark'] :is(.warning, .error) {
+  color: #ffc59a;
+}
+[data-theme='dark'] .warning {
+  background: #372c23;
+}
+[data-theme='dark'] :is(.plot-overlay, #profile-display-note) {
+  background: #172624ec;
+}
+[data-theme='dark'] dialog::backdrop {
+  background: #060c0dcc;
+}
+[data-theme='dark'] .profile-axis button {
+  background: #233733;
+  color: var(--teal);
+}
+[data-theme='dark'] .profile-axis button:disabled {
+  background: transparent;
+  color: var(--muted);
+}
+[data-theme='dark'] .profile-tile {
+  background: var(--faint);
+}
+[data-theme='dark'] .profile-toolbar .iron-toggle[aria-pressed='true'] {
+  background: #3b3027;
+  border-color: #9c8068;
+  color: #efd0ad;
+}
