@@ -677,9 +677,11 @@ font-size: clamp(1.6rem, 2.65vw, 2.7rem);
   .inputs {
     --inset: 16px;
     --sidebar-room: calc(100dvh - var(--header-height) - 2 * var(--inset));
-    align-self: end;
+    /* Pinned under the header. The two cards are never taller than the room below it, so their last control stays in
+       reach; on a window taller than the cards they sit at the top instead of at the bottom edge. */
+    align-self: start;
     position: sticky;
-    bottom: var(--inset);
+    top: calc(var(--header-height) + var(--inset));
     display: flex;
     flex-direction: column;
     max-block-size: var(--sidebar-room);
