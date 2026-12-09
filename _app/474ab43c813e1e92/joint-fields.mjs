@@ -1,0 +1,416 @@
+// The adaptive P18 model returns its native mass and radius grids for each draw.
+import { profileColumns, storeColumn, weightedProfileColumn } from './profile-bands.mjs';
+import { loadProfileModel, openProfileEngine, recordBytes } from './profile-engine.mjs';
+
+export const jointModel = 'p18-monotone-recycled-atmosphere';
+export const quantities = {
+  r: { name: 'Radius', symbol: 'R', unit: 'R⊕' },
+  P: { name: 'Pressure', symbol: 'P', unit: 'GPa', log: true },
+  rho: { name: 'Density', symbol: 'ρ', unit: 'kg/m³', log: true },
+  T: { name: 'Temperature', symbol: 'T', unit: 'K' },
+  g: { name: 'Gravity', symbol: 'g', unit: 'm/s²' },
+  tau: { name: 'Envelope optical depth', symbol: 'τ', unit: 'dimensionless', log: true },
+};
+export const fieldNames = Object.keys(quantities);
+export const axesKey = (mode) =>
+  [mode.inverse ? 'radius' : 'mass', +mode.massFraction, +mode.radiusFraction].join('/');
+export const jointKey = (mode) => mode.field + '/' + axesKey(mode);
+const first = (field) => (field === 'tau' ? 500 : 0);
+
+function upper(a, x, lo = 0, hi = a.length) {
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (a[mid] <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Look up a shell once for all the fields on that grid. The mantle-side
+// value owns the shared interface; samples above it use the envelope copy.
+function bracket(x, at, start, slot) {
+  const end = x.length - 1;
+  if (at < x[start] || at > x[end]) return false;
+  let left, right;
+  if (at === x[start]) left = right = start;
+  else if (at === x[end]) left = right = end;
+  else {
+    const stop = start === 0 && at <= x[499] ? 500 : x.length;
+    if (stop === x.length) start = Math.max(start, 500);
+    right = upper(x, at, start, stop);
+    if (right === stop) left = right = stop - 1;
+    else {
+      left = Math.max(start, right - 1);
+      if (x[right] === x[left]) left = right;
+    }
+  }
+  slot.left = left;
+  slot.right = right;
+  slot.t = left === right ? 0 : (at - x[left]) / (x[right] - x[left]);
+  return true;
+}
+
+function valueAtShell(y, start, slot) {
+  const v = y[slot.left - start];
+  return v + slot.t * (y[slot.right - start] - v);
+}
+export function unpackFields(buffer, rows) {
+  if (buffer.byteLength !== recordBytes * rows.length)
+    throw Error('Incomplete interior profile response.');
+  return rows.map((raw, i) => {
+    // A separate buffer for each planet lets discarded subset rows be collected.
+    const b = buffer.slice(i * recordBytes, (i + 1) * recordBytes);
+    const above = new Float64Array(b, 0, 1)[0];
+    if (above === -1) return { issue: 'outside' };
+    if (above === -2) return { issue: 'undefined' };
+    if (!(above > 0 && above < 1))
+      throw Error('Invalid mass coordinate in the returned interior profile.');
+    const m = new Float64Array(b, 8, 1000);
+    let pos = 8008;
+    const values = {};
+    for (const k of ['r', 'P', 'rho', 'T', 'g', 'tau']) {
+      values[k] = new Float32Array(b, pos, k === 'tau' ? 500 : 1000);
+      pos += values[k].byteLength;
+    }
+    const mass = raw[0],
+      core = raw[1] * (1 - raw[3]),
+      waterMass = raw[2] * (1 - raw[3]);
+    const env = raw[3] + waterMass,
+      radii = values.r;
+    // Projection by binary search needs each material's native coordinates in order.
+    // The two independently tabulated copies of the interface can differ by roundoff.
+    if (m[0] !== 0 || radii[0] !== 0 || !(radii[999] > 0)) return { issue: 'undefined' };
+    for (const axis of [m, radii]) {
+      for (let j = 1; j < 1000; j++) {
+        if (j !== 500 && axis[j] < axis[j - 1]) return { issue: 'undefined' };
+      }
+      if (Math.abs(axis[499] - axis[500]) > 1e-6 * axis[999]) return { issue: 'undefined' };
+    }
+    const coreShell = {};
+    if (!bracket(m, mass * core, 0, coreShell)) return { issue: 'undefined' };
+    const g = {
+      mass,
+      core,
+      solid: 1 - env,
+      above,
+      water: waterMass / env,
+      surface: radii[999],
+      coreRadius: valueAtShell(radii, 0, coreShell),
+      solidRadius: radii[499],
+    };
+    return { m, values, structure: g, inputs: Float32Array.from(raw) };
+  });
+}
+
+// Resample T(r) on each material separately so even a very thin envelope
+// retains both endpoints. These coordinates are independent of the chart axes.
+export function portraitProfile(p) {
+  if (!p?.structure) return null;
+  const { structure, values } = p, slot = {};
+  const ends = [0, structure.coreRadius, structure.solidRadius, structure.surface];
+  const samples = 128, temperature = new Float32Array(3 * samples);
+  const envelopeOpacity = new Float32Array(samples);
+  for (let layer = 0; layer < 3; layer++) {
+    const start = layer === 2 ? 500 : 0;
+    for (let i = 0; i < samples; i++) {
+      const f = i / (samples - 1);
+      const r = i === samples - 1 ? ends[layer + 1] : ends[layer] + f * (ends[layer + 1] - ends[layer]);
+      bracket(values.r, Math.max(values.r[start], r), start, slot);
+      temperature[layer * samples + i] = valueAtShell(values.T, 0, slot);
+      if (layer === 2) {
+        const tau = i === 0 ? values.tau[0] : valueAtShell(values.tau, 500, slot);
+        envelopeOpacity[i] = -Math.expm1(-tau);
+      }
+    }
+  }
+  // The two copies of the mantle/envelope interface can differ by roundoff.
+  temperature[2 * samples] = values.T[500];
+  // Local pressure scale height P/(rho*g), expressed in transit radii.
+  const scaleHeight = values.P.at(-1) * 1e9 /
+    (values.rho.at(-1) * values.g.at(-1) * structure.surface * 6.371e6);
+  return { structure, inputs: p.inputs, temperature, envelopeOpacity, scaleHeight };
+}
+
+const unavailable = 'The interior profile model could not be loaded. Please try again.';
+const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
+// The profile model runs in the browser (profile-engine.mjs). A few engines in workers of their own share the planets of
+// a request; where a worker cannot start another worker, one engine runs here.
+const laneCount = () =>
+  typeof Worker === 'undefined' ? 0 : Math.max(0, Math.min(4, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
+function openLane(model) {
+  const worker = new Worker(new URL('./profile-engine-worker.mjs', import.meta.url), { type: 'module' });
+  const waiting = [];
+  const ready = new Promise((resolve, reject) => {
+    worker.onmessage = ({ data: m }) => {
+      if (m.ready) resolve();
+      else if (m.failed) reject(Error(m.failed));
+      else waiting.shift()?.resolve(m.records);
+    };
+    worker.onerror = (e) => {
+      const error = Error(e.message || 'The profile engine stopped.');
+      reject(error);
+      for (const job of waiting.splice(0)) job.reject(error);
+    };
+  });
+  const data = model.data.slice();
+  worker.postMessage({ model: { module: model.module, data } }, [data.buffer]);
+  return {
+    ready,
+    close: () => worker.terminate(),
+    run: (rows) =>
+      new Promise((resolve, reject) => {
+        waiting.push({ resolve, reject });
+        worker.postMessage({ rows }, [rows.buffer]);
+      }),
+  };
+}
+let engines;
+async function openEngines() {
+  const model = await loadProfileModel();
+  let lanes = [];
+  try {
+    lanes = Array.from({ length: laneCount() }, () => openLane(model));
+    await Promise.all(lanes.map((lane) => lane.ready));
+  } catch {
+    for (const lane of lanes) lane.close();
+    lanes = [];
+  }
+  return { lanes, local: lanes.length ? null : await openProfileEngine(model) };
+}
+export async function fetchFields(rows, signal) {
+  let e;
+  try {
+    e = await (engines ??= openEngines());
+  } catch {
+    engines = undefined;
+    throw Error(unavailable);
+  }
+  signal?.throwIfAborted();
+  const records = new Uint8Array(recordBytes * rows.length);
+  if (e.lanes.length) {
+    const share = e.lanes.map(() => []);
+    rows.forEach((_, i) => share[i % share.length].push(i));
+    let parts;
+    try {
+      parts = await Promise.all(
+        share.map((indices, l) => {
+          if (!indices.length) return null;
+          const packed = new Float64Array(9 * indices.length);
+          indices.forEach((i, j) => packed.set(rows[i], 9 * j));
+          return e.lanes[l].run(packed);
+        }),
+      );
+    } catch {
+      for (const lane of e.lanes) lane.close();
+      engines = undefined;
+      throw Error(unavailable);
+    }
+    signal?.throwIfAborted();
+    share.forEach((indices, l) =>
+      indices.forEach((i, j) => records.set(parts[l].subarray(j * recordBytes, (j + 1) * recordBytes), i * recordBytes)),
+    );
+  } else
+    for (let i = 0; i < rows.length; i++) {
+      if (i) {
+        // Between two planets the worker answers its messages, so a superseded request stops here.
+        await pause();
+        signal?.throwIfAborted();
+      }
+      e.local(rows[i], records, i * recordBytes);
+    }
+  return unpackFields(records.buffer, rows);
+}
+
+function coordinates(p, mode) {
+  const g = p.structure;
+  return mode.inverse
+    ? { x: p.values.r, scale: mode.radiusFraction ? g.surface : 1 }
+    : { x: p.m, scale: mode.massFraction ? g.mass : 1 };
+}
+function ordinate(p, mode) {
+  if (mode.field !== 'r') return { y: p.values[mode.field], scale: 1 };
+  if (mode.inverse) return { y: p.m, scale: mode.massFraction ? p.structure.mass : 1 };
+  return { y: p.values.r, scale: mode.radiusFraction ? p.structure.surface : 1 };
+}
+
+export function planetCurves(p, mode) {
+  const h = coordinates(p, mode);
+  const x = h.scale === 1 ? h.x : Float64Array.from(h.x, (v) => v / h.scale);
+  const curves = {};
+  for (const field of fieldNames) {
+    const v = ordinate(p, { ...mode, field });
+    curves[field] = {
+      x: field === 'tau' ? x.subarray(500) : x,
+      y: v.scale === 1 ? v.y : Float64Array.from(v.y, (value) => value / v.scale),
+      structure: p.structure,
+    };
+  }
+  return curves;
+}
+
+function domain(p, mode, start) {
+  const h = coordinates(p, mode);
+  return {
+    ...h,
+    left: h.x[start] / h.scale,
+    right: h.x[999] / h.scale,
+    boundary: h.x[499] / h.scale,
+    core: (mode.inverse ? p.structure.coreRadius : p.structure.core * p.structure.mass) / h.scale,
+  };
+}
+function shellAt(d, x, start, slot) {
+  if (x < d.left || x > d.right) return false;
+  const at =
+    x === d.left
+      ? d.x[start]
+      : x === d.right
+        ? d.x[999]
+        : Math.max(d.x[start], Math.min(d.x[999], x * d.scale));
+  return bracket(d.x, at, start, slot);
+}
+export function fieldValueAt(p, mode, x) {
+  const start = first(mode.field),
+    slot = {};
+  if (!shellAt(domain(p, mode, start), x, start, slot)) return NaN;
+  const v = ordinate(p, mode);
+  return valueAtShell(v.y, start, slot) / v.scale;
+}
+
+function cumulative(values, weights) {
+  const indices = Uint32Array.from(values, (_, i) => i).sort((a, b) => values[a] - values[b]);
+  const x = Float64Array.from(indices, (i) => values[i]),
+    w = new Float64Array(x.length + 1);
+  for (let i = 0; i < x.length; i++) w[i + 1] = w[i] + weights[indices[i]];
+  return { x, w };
+}
+export function fieldSupportAt(s, x) {
+  const added = upper(s.starts.x, x);
+  let ended = upper(s.ends.x, x);
+  while (ended && s.ends.x[ended - 1] === x) ended--;
+  return {
+    count: added - ended,
+    share: Math.max(0, Math.min(1, (s.starts.w[added] - s.ends.w[ended]) / s.total)),
+  };
+}
+
+function sharedGrid(domains, support, mode) {
+  const n = domains.length;
+  const lo = support.starts.x[0],
+    hi = support.ends.x.at(-1),
+    knots = new Set([lo, hi]);
+  const add = (x) => {
+    if (x >= lo && x <= hi) knots.add(x);
+  };
+  for (let k = 0; k <= 160; k++) {
+    const t = k / 160;
+    add(lo + (hi - lo) * t);
+    add(lo + (hi - lo) * t * t * t);
+  }
+  // Keep interface steps and near-transit gradients visible, including on an
+  // absolute axis where different planets finish at different coordinates.
+  const sorted = [...domains].sort((a, b) => a.right - b.right);
+  const representatives = Math.min(n, 17);
+  for (let k = 0; k < representatives; k++) {
+    const e = sorted[Math.round((k * (n - 1)) / Math.max(1, representatives - 1))];
+    for (const bound of [e.left, e.core, e.boundary, e.right]) {
+      add(bound);
+      add(bound + 4 * Number.EPSILON * Math.max(1, Math.abs(bound)));
+    }
+    for (let j = 0; j <= 64; j++) add(e.right - (e.right - e.left) * 10 ** (-j / 8));
+  }
+  if (!mode.inverse && mode.massFraction) for (let j = 0; j <= 120; j++) add(1 - 10 ** (-j / 8));
+  // Cover islands of support on both sides of a physical gap.
+  const byStart = [...domains].sort((a, b) => a.left - b.left);
+  let previous = byStart[0].right;
+  for (const e of byStart) {
+    if (e.left > previous) {
+      add(previous);
+      add((previous + e.left) / 2);
+      add(e.left);
+    }
+    previous = Math.max(previous, e.right);
+  }
+  return Float64Array.from(knots).sort();
+}
+
+// The five whole-planet fields share a native coordinate search, grid and
+// support weights. Optical depth has its own 500-node atmospheric domain.
+async function summarizeGrid(rows, mode, keys, checkpoint) {
+  const n = rows.length,
+    start = first(keys[0]);
+  const weights = Float64Array.from(rows, (row) => row.w);
+  const domains = rows.map((row) => domain(row.p, mode, start));
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  const support = {
+    starts: cumulative(
+      domains.map((d) => d.left),
+      weights,
+    ),
+    ends: cumulative(
+      domains.map((d) => d.right),
+      weights,
+    ),
+    total,
+  };
+  const x = sharedGrid(domains, support, mode);
+  const traces = keys.map((field) => ({
+    field,
+    ordinates: rows.map((row) => ordinate(row.p, { ...mode, field })),
+    values: new Float64Array(n),
+    columns: profileColumns(x.length),
+  }));
+  const order = new Uint32Array(n),
+    slot = {};
+  for (let k = 0; k < x.length; k++) {
+    if (k % 16 === 0) await checkpoint(k, x.length, start === 0 ? 'interior' : 'atmosphere');
+    let count = 0,
+      weight = 0;
+    for (let i = 0; i < n; i++) {
+      if (!shellAt(domains[i], x[k], start, slot)) continue;
+      order[count++] = i;
+      weight += weights[i];
+      for (const trace of traces) {
+        const v = trace.ordinates[i];
+        trace.values[i] = valueAtShell(v.y, start, slot) / v.scale;
+      }
+    }
+    const indices = order.subarray(0, count);
+    for (const { columns, values } of traces) {
+      if (!count) {
+        for (const col of Object.values(columns)) col[k] = NaN;
+        continue;
+      }
+      indices.sort((a, b) => values[a] - values[b]);
+      storeColumn(columns, k, weightedProfileColumn(indices, weights, weight, values));
+    }
+  }
+  const result = {};
+  for (const { field, columns, values, ordinates } of traces) {
+    for (let i = 0; i < n; i++) {
+      order[i] = i;
+      values[i] = ordinates[i].y.at(-1) / ordinates[i].scale;
+    }
+    order.sort((a, b) => values[a] - values[b]);
+    result[field] = {
+      x,
+      ...columns,
+      surface: weightedProfileColumn(order, weights, total, values),
+      fieldSupport: support,
+      draws: n,
+    };
+  }
+  return result;
+}
+
+export async function summarizeFields(population, mode, checkpoint = () => {}) {
+  const rows = population.filter((row) => row.p?.structure && row.w > 0);
+  if (!rows.length) return {};
+  const body = await summarizeGrid(
+    rows,
+    mode,
+    fieldNames.filter((k) => k !== 'tau'),
+    checkpoint,
+  );
+  const envelope = await summarizeGrid(rows, mode, ['tau'], checkpoint);
+  return { ...body, ...envelope };
+}

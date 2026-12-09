@@ -1,0 +1,1134 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#163336" />
+    <script src="appearance.js"></script>
+    <meta
+      name="description"
+      content="Explore planetary systems, shared host-star properties and the interior profiles of their planets."
+    />
+    <title>Interior Lab · Planet inference</title>
+    <link rel="icon" type="image/png" href="assets/icon.png" />
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="appearance.css" />
+    <link rel="stylesheet" href="method.css" />
+    <script type="module" src="app.mjs"></script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="shell top-inner">
+        <a class="brand" href="./" aria-label="Interior Lab home"
+          ><span class="orbit" aria-hidden="true"></span>Interior Lab</a
+        >
+        <nav aria-label="Workspace navigation">
+          <a class="active" href="#workspace">Workspace</a
+          ><button class="nav-button" type="button" id="open-method" aria-controls="method-dialog" aria-haspopup="dialog" aria-expanded="false">Model &amp; method</button>
+        </nav>
+        <div class="workspace-actions">
+          <details class="cpu-activity" id="cpu-activity" data-state="busy">
+            <summary id="cpu-toggle" aria-controls="cpu-panel" title="CPU activity and sampling budget">
+              <i class="cpu-light" aria-hidden="true"></i>
+              <span class="cpu-copy"><strong id="cpu-task" role="status">Starting engine</strong><small id="cpu-context"></small></span>
+              <span id="cpu-percent" hidden></span>
+            </summary>
+            <section class="cpu-panel" id="cpu-panel" aria-labelledby="cpu-heading">
+              <div class="activity-heading"><h2 id="cpu-heading">CPU activity</h2><span id="cpu-system"></span></div>
+              <div class="activity-budget">
+                <label for="budget">Sampling budget</label>
+                <select id="budget" disabled>
+                  <option value="explore">Explore</option>
+                  <option value="refine">Refine</option>
+                  <option value="atlas">Full</option>
+                </select>
+              </div>
+              <p class="activity-policy" id="budget-description"></p>
+              <section class="activity-section" aria-labelledby="sampling-heading">
+                <div class="activity-heading"><h3 id="sampling-heading">Posterior sampling</h3><span id="run-state" role="status">Starting</span></div>
+                <progress id="sampling-progress" aria-label="Posterior sampling progress" max="1" hidden></progress>
+                <small class="work-detail" id="sampling-work" hidden></small>
+                <dl id="sampling-numbers">
+                  <div><dt>Host stars sampled</dt><dd id="stars">—</dd></div>
+                  <div><dt>Effective host stars</dt><dd id="host-ess">—</dd></div>
+                  <div><dt>Retained draws</dt><dd id="retained-count">—</dd></div>
+                  <div><dt id="ess-label">Effective retained draws</dt><dd id="ess">—</dd></div>
+                  <div><dt>Sampling workers</dt><dd id="lane-count">—</dd></div>
+                  <div><dt>Sampling time</dt><dd id="latency">—</dd></div>
+                  <div><dt>Posterior ready</dt><dd id="chart-time">—</dd></div>
+                </dl>
+              </section>
+              <section class="activity-section" aria-labelledby="profile-work-heading">
+                <div class="activity-heading"><h3 id="profile-work-heading">Interior profiles</h3><span id="cpu-member"></span></div>
+                <div id="profile-tasks"></div>
+              </section>
+              <div id="other-tasks" hidden></div>
+              <span class="engine-status" id="engine-status"><i></i>Loading engine</span>
+            </section>
+          </details>
+          <label class="setting-switch theme-switch" title="Dark mode">
+            <span class="theme-caption">Dark mode</span>
+            <input id="theme-switch" type="checkbox" role="switch" />
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+        </div>
+      </div>
+    </header>
+    <main class="shell" id="workspace">
+      <section class="hero" aria-labelledby="system-title">
+        <div class="system-controls" id="system-controls" inert>
+          <div class="system-identity">
+            <label for="system">Planetary system</label>
+            <div class="system-picker">
+              <h1 id="system-title">Loading…</h1>
+              <select id="system" aria-describedby="system-context">
+                <option value="">Loading systems…</option>
+              </select>
+            </div>
+            <p id="system-context"></p>
+          </div>
+          <button id="custom" type="button"><span aria-hidden="true">+</span> Custom system</button>
+        </div>
+        <div class="system-visual">
+          <div class="orbit-mode">
+            <output id="orbit-factor" for="orbit-true-scale" aria-live="polite"></output>
+            <label class="setting-switch orbit-switch">
+              True scale
+              <input
+                id="orbit-true-scale"
+                type="checkbox"
+                role="switch"
+                checked
+                disabled
+                aria-controls="orbit-map orbit-references orbit-ruler"
+                aria-describedby="orbit-factor"
+              />
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+          <div class="orbit-viewport">
+            <div
+              class="orbit-map"
+              id="orbit-map"
+              role="group"
+              aria-label="Star and planets in orbital order"
+            >
+              <div id="orbit-surfaces" aria-hidden="true" hidden></div>
+              <canvas id="orbit-art" aria-hidden="true"></canvas>
+              <i id="orbit-glint" aria-hidden="true" hidden></i>
+              <div id="orbit-targets"></div>
+              <p id="orbit-message" role="status" hidden></p>
+            </div>
+          </div>
+          <aside id="orbit-references" aria-label="Solar System reference sizes" hidden>
+            <div data-reference="Earth"><span>Earth</span><i aria-hidden="true"></i></div>
+            <div data-reference="Neptune"><span>Neptune</span><i aria-hidden="true"></i></div>
+            <div data-reference="Jupiter"><span>Jupiter</span><i aria-hidden="true"></i></div>
+          </aside>
+          <canvas
+            id="orbit-ruler"
+            role="img"
+            aria-label="Orbital distance in astronomical units, measured from the centre of the host star"
+          ></canvas>
+        </div>
+      </section>
+      <div class="layout">
+        <aside class="inputs" inert>
+          <section class="card obs" data-compact="true">
+            <div class="card-title">
+              <h2>Observations</h2>
+              <div class="observation-actions">
+                <button id="show-original" class="text-button" type="button" aria-pressed="false" disabled>Show original</button>
+                <button
+                  class="text-button"
+                  id="reset-inputs"
+                  type="button"
+                  title="Restore the loaded measurements"
+                >
+                  Reset</button
+                ><button
+                  class="outline mobile-control"
+                  id="edit-toggle"
+                  type="button"
+                  aria-expanded="false"
+                  aria-controls="observation-controls"
+                >
+                  Edit inputs
+                </button>
+              </div>
+            </div>
+            <p id="mobile-observations" class="mobile-control"></p>
+            <p id="original-note" class="small" role="status" hidden></p>
+            <button id="solar-measurements" class="outline solar-measurements" type="button" aria-haspopup="dialog" hidden>Simulated observations</button>
+            <div id="observation-controls">
+              <div id="member-control" hidden>
+                <label for="member-focus">Planet to explore</label>
+                <select id="member-focus"></select>
+              </div>
+              <div id="planet-fields"></div>
+              <p id="measurement-help" class="small measurement-help">
+                Drag the dot to move the center or either end of the bar to change the error. The shading
+                marks ±1σ (about 68%).
+              </p>
+              <details class="star-details">
+                <summary>Host star &amp; orbit</summary>
+                <dl id="star-preview"></dl>
+                <button id="edit-measurements" class="outline wide">Edit all measurements</button>
+              </details>
+            </div>
+            <p id="input-warning" class="warning" role="status" hidden></p>
+          </section>
+          <section id="inspector" class="card inspector" aria-labelledby="inspect-title">
+            <div class="card-title">
+              <h2 id="inspect-title">Selected interior</h2>
+              <button id="close-inspect" class="text-button" type="button" hidden>Dismiss</button>
+            </div>
+            <h3 id="portrait-name"></h3>
+            <p id="portrait-size"></p>
+            <div class="tools portrait-modes" role="group" aria-label="Planet view">
+              <button id="portrait-exterior" type="button" aria-pressed="false" aria-controls="planet-portrait" disabled>Exterior</button>
+              <button id="portrait-cut" type="button" aria-pressed="true" aria-controls="planet-portrait" disabled>Quarter cut</button>
+            </div>
+            <div class="portrait-stage">
+              <canvas id="planet-portrait" width="672" height="672" role="img" aria-label="Planet interior"></canvas>
+            </div>
+            <p id="portrait-status" class="small" role="status">Waiting for a posterior draw…</p>
+            <table id="portrait-layers" hidden>
+              <thead><tr><th scope="col">Layer</th><th scope="col">Mass fraction</th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><i class="core-key"></i>Iron-rich core</th><td></td></tr>
+                <tr><th scope="row"><i class="mantle-key"></i>Silicate mantle</th><td></td></tr>
+                <tr><th scope="row"><i class="envelope-key"></i>Envelope</th><td></td></tr>
+              </tbody>
+            </table>
+            <p id="portrait-source" class="small"></p>
+            <details id="portrait-details" hidden>
+              <summary>Draw details</summary>
+              <p id="portrait-thermal" class="small"></p>
+              <dl id="draw-values"></dl>
+              <div id="system-inspection" hidden></div>
+              <p class="small" id="draw-edge" hidden>Triangles point toward values beyond the displayed axes.</p>
+            </details>
+          </section>
+        </aside>
+        <div class="results">
+          <section
+            class="card whole-posterior"
+            id="whole-posterior"
+            aria-labelledby="whole-title"
+          >
+            <div class="plot-title">
+              <h2 id="whole-title">Shared host star</h2>
+              <span id="system-scope" role="status">Awaiting draws</span>
+              <div class="host-heading-actions">
+                <button type="button" class="outline axes-toggle" id="host-axes-toggle"
+                  aria-label="Host star axes" aria-expanded="false" aria-controls="axis-settings">
+                  <span class="tune-icon" aria-hidden="true">☷</span> Axes
+                </button>
+                <button type="button" class="outline correlation-toggle" id="host-correlation" hidden>Show correlation</button>
+                <button type="button" class="outline" id="host-matrix-toggle"
+                  aria-expanded="false" aria-controls="system-host-distributions">Show 6×6</button>
+              </div>
+            </div>
+            <p class="posterior-hint">Drag to select matching draws throughout the system.<span id="host-pick-hint" hidden> Click a point to inspect that draw.</span></p>
+            <div class="host-plot-tools">
+              <div id="host-brush-tools" class="tools" role="group" aria-label="Host star selection tool" hidden>
+                <button type="button" data-brush-tool="box" aria-pressed="true"><i class="box-icon"></i>Box</button>
+                <button type="button" data-brush-tool="lasso" aria-pressed="false"><i class="lasso-icon"></i>Lasso</button>
+              </div>
+              <div class="tools histogram-tools" id="host-histogram-tools" role="group" aria-label="Host histogram overlays and statistics"></div>
+            </div>
+            <p id="host-comparison-note" class="small" hidden>The stellar prior is flat within the sampler’s bounds. The stellar measurement likelihood is Gaussian. A fixed input appears as a vertical line.</p>
+            <div class="plot-wrap" id="system-host-distributions">
+              <canvas id="host-plot" tabindex="0"
+                aria-label="Host star posterior. Drag to select shared draws, or use Select by range under Axes. Click a point or press Enter to inspect a draw. Escape clears the brush.">
+                Histograms and pairwise distributions of the six host star properties.
+              </canvas>
+            </div>
+            <span class="original-key">Original measurements</span>
+          </section>
+          <section class="card explorer" aria-labelledby="posterior-heading">
+            <div class="plot-title">
+              <div>
+                <h2 id="posterior-heading">Planet posteriors</h2>
+                <p id="posterior-note">Select a planet name to view its interior profiles.</p>
+              </div>
+              <button
+                class="outline axes-toggle"
+                id="axes-toggle"
+                aria-label="Planet axes"
+                aria-expanded="false"
+                aria-controls="axis-settings"
+              >
+                <span class="tune-icon" aria-hidden="true">☷</span> Axes
+              </button>
+            </div>
+            <div id="axis-settings" class="settings" data-scope="planet" hidden>
+              <fieldset id="planet-axes">
+                <legend>Planet axes <small>Choose at least two</small></legend>
+                <div id="axis-options" class="axis-options"></div>
+              </fieldset>
+              <fieldset id="host-axes" hidden>
+                <legend>Host star axes <small>Choose at least two</small></legend>
+                <div id="host-axis-options" class="axis-options"></div>
+              </fieldset>
+              <form id="range-form">
+                <label for="range-axis">Select by range</label>
+                <div class="range-controls">
+                  <select id="range-axis">
+                    <optgroup label="Focused planet" id="range-planet"></optgroup>
+                    <optgroup label="Host star" id="range-host"></optgroup>
+                  </select>
+                  <input
+                    type="number"
+                    step="any"
+                    id="range-low"
+                    aria-label="Range minimum"
+                    placeholder="Min"
+                    required
+                  /><input
+                    type="number"
+                    step="any"
+                    id="range-high"
+                    aria-label="Range maximum"
+                    placeholder="Max"
+                    required
+                  /><button class="outline" type="submit">Select</button>
+                </div>
+                <span id="range-error" class="error" role="status"></span>
+              </form>
+              <div id="planet-reference-settings">
+                <label class="check-label">
+                  <input id="reference" type="checkbox" aria-describedby="reference-note" disabled />
+                  Compare with stored plaNETic medians
+                </label>
+                <p class="small" id="reference-note"></p>
+              </div>
+            </div>
+            <div class="plot-bar">
+              <div class="tool-tile">
+                <span>Selection</span>
+                <div class="tools" role="group" aria-label="Selection tool">
+                  <button id="box" data-brush-tool="box" aria-pressed="true"><i class="box-icon"></i>Box</button>
+                  <button id="lasso" data-brush-tool="lasso" aria-pressed="false"><i class="lasso-icon"></i>Lasso</button>
+                </div>
+              </div>
+              <div class="tool-tile">
+                <span>Histogram</span>
+                <div class="tools histogram-tools" role="group" aria-label="Histogram overlays and statistics">
+                  <button id="hist-prior" aria-pressed="false" title="Physically allowed compositions before fitting the transit depths">
+                    <i class="prior-key" aria-hidden="true"></i>Show prior
+                  </button>
+                  <button id="hist-likelihood" aria-pressed="false" title="Full posterior divided by prior in each bin, relative to the peak">
+                    <i class="likelihood-key" aria-hidden="true"></i>Show likelihood
+                  </button>
+                  <button id="hist-median" aria-pressed="false">
+                    <i class="median-key" aria-hidden="true"></i>Median
+                  </button>
+                  <button id="hist-mean" aria-pressed="false">
+                    <i class="mean-key" aria-hidden="true"></i>Mean
+                  </button>
+                  <button id="hist-interval" aria-pressed="false">
+                    <i class="interval-key" aria-hidden="true"></i>Central 68%
+                  </button>
+                </div>
+              </div>
+              <div class="mass-stat">
+                <span>Posterior in selection</span><strong id="probability">—</strong>
+              </div>
+            </div>
+            <p id="hist-comparison-note" class="small" role="status" hidden></p>
+            <div class="posterior-rows">
+              <div id="system-planet-rows"></div>
+              <div class="plot-overlay" id="plot-overlay" role="status">Computing posterior…</div>
+            </div>
+            <button class="text-button" id="solar-earth" type="button" aria-haspopup="dialog" hidden>Earth measurements · outside interior-model range</button>
+            <div class="legend">
+              <span class="original-key">Original measurements</span>
+              <span>Water by mass</span><span><i class="low"></i>&lt;1%</span
+              ><span><i class="mid"></i>1–5%</span><span><i class="high"></i>≥5%</span>
+              <span id="histogram-reference" hidden
+                ><i></i>Full posterior outline · each at its own peak</span
+              >
+              <span id="planetic-reference" hidden><i></i>plaNETic median</span>
+            </div>
+            <p class="plot-caption">
+              Composition is shown in mass percent. H/He uses a logarithmic axis. Drag to select a range
+              or click outside it to clear the brush.
+            </p>
+            <div class="filter-bar">
+              <span id="selection-label">Full posterior</span>
+              <div>
+                <button class="text-button" id="keep" disabled>Keep</button
+                ><button class="text-button" id="exclude" disabled>Exclude</button
+                ><button class="text-button" id="clear" disabled>Clear brush</button
+                ><button class="text-button" id="reset" hidden>Reset filters</button>
+              </div>
+            </div>
+          </section>
+          <figure
+            id="radius-figure"
+            class="card radius-figure"
+            aria-labelledby="radius-title"
+            data-phase="pending"
+          >
+            <div class="radius-heading">
+              <h2 id="radius-title">Interior profiles</h2>
+              <span id="profile-member-name"></span>
+            </div>
+            <p class="profile-description">Select a plot to explore it below.</p>
+            <div
+              id="profile-overview"
+              class="profile-overview"
+              role="group"
+              aria-label="Choose a profile for the main viewer"
+            ></div>
+            <p id="overview-coordinate" class="overview-coordinate"></p>
+            <div class="overview-status">
+              <p id="radius-status" role="status">Waiting for posterior draws…</p>
+              <button class="outline" type="button" id="radius-more" hidden>Refine further</button>
+            </div>
+            <div id="profile-detail" role="region" aria-labelledby="focus-profile-title">
+              <h4 id="focus-profile-title" aria-live="polite">Radius</h4>
+              <div class="profile-toolbar">
+                <div class="tools" role="group" aria-label="Profile orientation">
+                  <button id="profile-forward" aria-pressed="true" title="Radius at enclosed mass">
+                    R(m)
+                  </button>
+                  <button id="profile-inverse" aria-pressed="false" title="Enclosed mass at radius">
+                    m(r)
+                  </button>
+                </div>
+                <div id="profile-mass-scale" class="tools" role="group" aria-label="Profile mass scale">
+                  <button id="mass-whole" aria-pressed="true">Whole planet</button>
+                  <button
+                    id="mass-envelope"
+                    aria-pressed="false"
+                    title="Logarithmic mass remaining, using fractional mass"
+                  >
+                    Envelope detail
+                  </button>
+                </div>
+                <button
+                  class="outline iron-toggle"
+                  id="profile-iron"
+                  aria-pressed="false"
+                  title="Incompressible pure iron at 8.30 g/cm³"
+                >
+                  Iron sphere
+                </button>
+                <button class="outline" type="button" id="field-scale" aria-pressed="false" hidden>Log scale</button>
+                <div class="tools zoom-tools" role="group" aria-label="Profile zoom">
+                  <button id="profile-out" aria-label="Zoom out">−</button
+                  ><button id="profile-in" aria-label="Zoom in">+</button>
+                  <button id="profile-reset" aria-label="Reset zoom and pan">Reset view</button>
+                </div>
+              </div>
+              <div class="profile-legend">
+                <span class="profile-key full"
+                  ><i aria-hidden="true"></i>Full posterior <small id="radius-full-n"></small
+                ></span>
+                <span id="radius-selection-key" class="profile-key selected" hidden
+                  ><i aria-hidden="true"></i>Selection <small id="radius-selected-n"></small
+                ></span>
+                <span id="radius-planet-key" class="profile-key planet" hidden>
+                  <i aria-hidden="true"></i>Selected planet
+                  <small role="status" id="radius-planet-state"></small>
+                </span>
+              </div>
+              <div class="sigma-legend" aria-label="Pointwise posterior coverage, darkest to lightest">
+                <span><i></i>1σ · 68.3%</span><span><i></i>2σ · 95.45%</span
+                ><span><i></i>3σ · 99.73%</span>
+              </div>
+              <p id="iron-note" class="small" hidden></p>
+              <div class="radius-canvas-wrap">
+                <p id="profile-display-note" role="status"></p>
+                <canvas
+                  id="radius-profile"
+                  tabindex="0"
+                  aria-describedby="radius-readout layer-readout profile-help"
+                  aria-label="Interior profile and sorted planet interiors. Left and right arrows inspect the curve, up and down arrows browse rows, and Enter selects a planet. Shift and arrow keys pan. Plus and minus zoom. Home resets the view."
+                  >Interior profiles and sampled layer boundaries.</canvas
+                >
+                <div class="profile-axis axis-x">
+                  <span id="x-quantity">Enclosed mass</span
+                  ><button id="x-unit" title="Change horizontal axis units">m/M</button>
+                </div>
+                <div class="profile-axis axis-y">
+                  <span id="y-quantity">Radius</span
+                  ><button id="y-unit" title="Change vertical axis units">R⊕</button>
+                </div>
+              </div>
+            </div>
+            <figcaption>
+              <div class="layer-legend">
+                <strong id="layer-sort-label">Sort by layer mass fraction</strong>
+                <div
+                  class="tools layer-sort"
+                  role="group"
+                  aria-label="Sort sampled planets using the horizontal axis"
+                >
+                  <button id="sort-core" aria-pressed="true"><i class="core-key"></i>Core</button>
+                  <button id="sort-mantle" aria-pressed="false">
+                    <i class="mantle-key"></i>Mantle
+                  </button>
+                  <button id="sort-envelope" aria-pressed="false">
+                    <i class="envelope-key"></i>Envelope
+                  </button>
+                </div>
+                <span id="layer-scope"></span>
+              </div>
+              <p id="profile-help">
+                Click a sampled row to inspect its planet. Wheel or pinch to zoom, then drag to pan.
+              </p>
+              <p id="profile-pick-note" role="status"></p>
+              <button class="text-button" id="locate-planet" hidden>Show in joint plot</button>
+              <p id="radius-readout"></p>
+              <p id="profile-support-note" class="small"></p>
+              <p id="layer-readout"></p>
+              <p id="planet-composition"></p>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+      <footer>
+        <span>Interior Lab</span><a href="#method" aria-haspopup="dialog" aria-controls="method-dialog">Model &amp; method</a>
+      </footer>
+    </main>
+    <dialog id="solar-dialog" aria-labelledby="solar-title">
+      <div class="dialog-head">
+        <div><h2 id="solar-title">Solar System at 20 pc</h2><p>Simulated PLATO observations</p></div>
+        <button class="close" type="button" aria-label="Close simulated observations">×</button>
+      </div>
+      <div class="dialog-body">
+        <p id="solar-sightline"></p>
+        <p id="solar-body-note" class="small" hidden></p>
+        <table class="solar-table">
+          <caption>Simulated measurements · 1σ at the nominal host mass and radius</caption>
+          <thead><tr><th scope="col">Quantity</th><th scope="col">Venus</th><th scope="col">Earth</th></tr></thead>
+          <tbody id="solar-values"></tbody>
+        </table>
+        <p>Only Venus enters the interior fit. Its posterior assumes the model’s water and hydrogen–helium envelope. Earth’s equilibrium temperature falls below the 300 K calibration limit.</p>
+        <details class="star-details"><summary>Observing assumptions and sources</summary>
+          <p id="solar-noise"></p>
+          <p>Depths are the squared planet-to-star radius ratio. The transit fit uses known orbital geometry, fixed solar limb darkening, and a local baseline for each transit. Ground-based follow-up supplies the masses, using 360 mock radial velocities over four years with 0.30 m/s residual noise after removing the six other planetary signals. Host uncertainties enter once through the shared Sun.</p>
+          <p><a href="https://ssd.jpl.nasa.gov/planets/approx_pos.html">JPL orbits</a> · <a href="https://ssd.jpl.nasa.gov/planets/phys_par.html">Planet sizes and masses</a> · <a href="https://academic.oup.com/mnras/article/473/1/345/4082231">Transit visibility zones</a> · <a href="https://link.springer.com/article/10.1007/s10686-025-09985-9">PLATO performance</a> · <a href="https://arxiv.org/abs/2410.20077">Solar variability and PLATO transits</a></p>
+        </details>
+      </div>
+    </dialog>
+    <dialog id="system-dialog" aria-labelledby="form-title">
+      <form id="system-form">
+        <div class="dialog-head">
+          <div>
+            <h2 id="form-title">Custom system</h2>
+            <p id="form-note">Enter the measurements and their 1σ uncertainties.</p>
+          </div>
+          <button class="close" type="button" aria-label="Close system editor">×</button>
+        </div>
+        <div class="dialog-body">
+          <label for="system-name">System name</label
+          ><input maxlength="70" id="system-name" required autocomplete="off" />
+          <button type="button" id="copy-system" class="text-button" hidden>
+            Copy current measurements
+          </button>
+          <div class="form-members">
+            <label id="form-member-control" hidden
+              >Planet
+              <select id="form-member"></select
+            ></label>
+            <label id="form-member-name-control" hidden
+              >Planet name <input id="form-member-name" autocomplete="off"
+            /></label>
+            <div>
+              <button class="outline" type="button" id="add-system-planet">Add planet</button>
+              <button class="text-button" type="button" id="remove-system-planet" hidden>
+                Remove planet
+              </button>
+            </div>
+          </div>
+          <div id="all-fields"></div>
+          <p class="error" id="form-error" role="alert"></p>
+        </div>
+        <div class="dialog-actions">
+          <button class="outline close-action" type="button">Cancel</button
+          ><button class="primary" type="submit">Run inference</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="method-dialog" aria-labelledby="method-title">
+      <div class="dialog-head">
+        <h2 id="method-title">Model &amp; method</h2>
+        <button class="close" type="button" aria-label="Close model and method">×</button>
+      </div>
+      <div class="method-tabs" role="tablist" aria-label="Model and method topics">
+        <button
+          id="method-tab-radius"
+          type="button"
+          role="tab"
+          aria-controls="method-radius"
+          aria-selected="true"
+        >
+          Radius model
+        </button>
+        <button
+          id="method-tab-inference"
+          type="button"
+          role="tab"
+          aria-controls="method-inference"
+          aria-selected="false"
+          tabindex="-1"
+        >
+          Inference
+        </button>
+        <button
+          id="method-tab-profiles"
+          type="button"
+          role="tab"
+          aria-controls="method-profiles"
+          aria-selected="false"
+          tabindex="-1"
+        >
+          Interior profiles
+        </button>
+        <button
+          id="method-tab-validation"
+          type="button"
+          role="tab"
+          aria-controls="method-validation"
+          aria-selected="false"
+          tabindex="-1"
+        >
+          Validation
+        </button>
+      </div>
+      <div class="method-content">
+        <section id="method-radius" role="tabpanel" aria-labelledby="method-tab-radius" tabindex="0">
+          <h3>How big would this planet look in transit?</h3>
+          <p class="method-intro">
+            A planet’s transit radius sets how much starlight it blocks. This neural network learned to
+            predict that radius from numerical models of planetary interiors. Change the example planet’s
+            mass to try a prediction.
+          </p>
+          <figure class="network-figure" aria-label="Interactive transit-radius network">
+            <div class="network-controls">
+              <div class="example-input">
+                <label for="example-mass">Example planet mass</label>
+                <div>
+                  <input id="example-mass" type="range" min="1" max="12" step="0.1" value="4" disabled />
+                  <output
+                    for="example-mass"
+                    id="example-mass-value"
+                    title="Planet mass in Earth masses"
+                    aria-live="off"
+                    >4.0 M⊕</output
+                  >
+                </div>
+              </div>
+              <div class="example-output">
+                <span>Predicted transit radius</span>
+                <output
+                  for="example-mass"
+                  id="example-radius"
+                  aria-label="Predicted transit radius in Earth radii"
+                  aria-live="off"
+                  >—</output
+                ><abbr class="radius-unit" title="Earth radii">R⊕</abbr>
+              </div>
+            </div>
+            <svg
+              id="radius-network"
+              role="img"
+              aria-labelledby="network-title network-desc"
+              xmlns="http://www.w3.org/2000/svg"
+            >
+              <title id="network-title">
+                The radius network, from a candidate interior to a transit radius
+              </title>
+              <desc id="network-desc">
+                Nine physical quantities and two derived quantities feed two fully connected hidden layers of
+                eight neurons. The final layer predicts one radius.
+              </desc>
+            </svg>
+            <figcaption>
+              <div class="network-inspect">
+                <label for="network-trace">Trace connections</label>
+                <select id="network-trace" disabled>
+                  <option value="">Whole network</option>
+                </select>
+              </div>
+              <p id="network-note" role="status">Loading the example network…</p>
+              <button id="network-retry" type="button" hidden>Retry example</button>
+            </figcaption>
+          </figure>
+          <p class="method-caption">
+            At 1,450 K with equal silica and magnesia fractions in the mantle, this example uses two hidden
+            layers of eight neurons. The slider holds composition, temperature and internal luminosity fixed.
+            Other temperatures and mantle compositions can use a different network.
+          </p>
+          <details class="method-detail">
+            <summary>Inside a hidden neuron</summary>
+            <div class="activation-detail">
+              <svg
+                id="activation-curve"
+                role="img"
+                aria-label="Smooth activation curve. Negative weighted inputs are suppressed. Large positive inputs pass almost linearly."
+                viewBox="0 0 228 112"
+              ></svg>
+              <p>
+                A neuron adds its inputs with learned weights and a bias, then applies the smooth activation
+                shown here. The curve approximates the Gaussian error linear unit (GELU). This network also
+                adjusts its weights with temperature. The last layer predicts log radius, which the app
+                converts to Earth radii.
+              </p>
+            </div>
+          </details>
+          <details class="method-detail">
+            <summary>Which planets use this network?</summary>
+            <p>
+              The two-layer network covers equilibrium temperatures from 1,365 K up to 1,560 K and mantle
+              magnesium shares Mg/(Mg + Si) from 0.35 up to 0.65, with the upper bounds excluded. The example
+              has a share of 0.50.
+            </p>
+            <p>
+              Cooler temperature ranges use networks with three hidden layers of 64 neurons. The hot range
+              uses three layers of 56. For mantle compositions outside the stated interval, the transition to
+              the hot network is at 1,392 K.
+            </p>
+          </details>
+        </section>
+        <section
+          id="method-inference"
+          role="tabpanel"
+          aria-labelledby="method-tab-inference"
+          tabindex="0"
+          hidden
+        >
+          <h3>Which interiors fit the measurements?</h3>
+          <p class="method-intro">
+            Different mixtures of iron, rock, water and gas can give the same planet mass and radius. The
+            histograms show how much support each mixture receives from the measurements and the model
+            assumptions.
+          </p>
+          <ol class="inference-steps">
+            <li>
+              <h4>Draw a host star</h4>
+              <p>
+                Sample the star’s mass, radius, temperature, age and element abundances within their
+                uncertainties. In a multi-planet system, every companion in a draw shares that same star.
+              </p>
+            </li>
+            <li>
+              <h4>Build candidate planets</h4>
+              <p>
+                Sample a mass, orbit and interior for each planet. The model allows an iron-rich core, a
+                silicate mantle and an envelope of water and hydrogen–helium. The star’s silicon, magnesium
+                and iron ratios constrain the rocky interior.
+              </p>
+            </li>
+            <li>
+              <h4>Compare the predicted transit with the observation</h4>
+              <p>
+                The predicted transit depth is approximately
+                <span class="method-equation">(<i>R</i>ₚ / <i>R</i>★)²</span>. Candidates closer to the
+                measured depth receive more weight. A preliminary sampling pass finds promising interiors,
+                and the final weights account for how often each candidate was proposed.
+              </p>
+            </li>
+          </ol>
+          <details class="method-detail">
+            <summary>How planets constrain their shared star</summary>
+            <p>
+              For each host draw, the sampler estimates how well each planet’s possible interiors fit its
+              observations. It multiplies these estimates to weight the star. Selecting a range for one
+              companion can therefore change the distributions for the others. Planet-specific errors are
+              treated as independent given the host. Enter their mass and radius uncertainties at the nominal
+              host values.
+            </p>
+          </details>
+          <details class="method-detail">
+            <summary>Reading a posterior histogram</summary>
+            <p>
+              A prior describes the compositions allowed before fitting the transit depth. The posterior
+              includes the transit measurement. <strong>Show prior</strong> overlays the prior, and
+              <strong>Show likelihood</strong> estimates the relative likelihood from the ratio of posterior
+              to prior bin mass. The stellar overlays show the bounded prior and the measurement curve.
+            </p>
+            <p>
+              Brush a histogram or a pair of quantities to follow the same draws throughout the system.
+              <strong>Show original</strong> compares edited observations with the starting measurements
+              using the same physical cuts, bins and density scale. A correlation line reports the weighted
+              relationship within the displayed draws.
+            </p>
+          </details>
+          <details class="method-detail">
+            <summary>Sampling budgets and effective draws</summary>
+            <p>
+              In a single-planet fit, Explore and Refine target 20,000 and 80,000 effective proposal draws,
+              subject to a host-star limit. Each star has 41 candidate interiors. Full uses 52,710 stars. For
+              multiple planets the three budgets use 8,192, 24,576 and 52,710 shared stars, with 128
+              candidate interiors per planet per star and four joint draws per supported star.
+            </p>
+            <p>
+              The effective count falls when a few draws carry most of the weight. Open
+              <strong>CPU activity</strong> beside Dark mode for achieved counts and progress. Posterior
+              sampling runs in your browser.
+            </p>
+          </details>
+        </section>
+        <section id="method-profiles" role="tabpanel" aria-labelledby="method-tab-profiles" tabindex="0" hidden>
+          <h3>From the core to the atmosphere</h3>
+          <p class="method-intro">
+            Follow one planet from nine physical inputs to six interior curves. For ordinary interiors, networks
+            estimate radius, density and temperature. The shell equations refine that starting structure. Select
+            a network to see its layers or change the planet to follow another path.
+          </p>
+          <p id="profile-diagram-status" class="small" role="status">Loading the profile diagram…</p>
+          <button id="profile-diagram-retry" class="outline" type="button" hidden>Retry examples</button>
+          <div id="profile-model-guide" hidden>
+            <figure
+              class="network-figure profile-network-board"
+              aria-label="Interactive interior profile architecture"
+            >
+              <div class="network-controls">
+                <label class="profile-case-label" for="profile-example-case"
+                  >Example planet
+                  <select id="profile-example-case"></select>
+                </label>
+                <div class="example-input">
+                  <label for="profile-example-mass">Planet mass</label>
+                  <div>
+                    <input
+                      id="profile-example-mass"
+                      type="range"
+                      min="1"
+                      max="12"
+                      step="1"
+                      value="4"
+                      aria-controls="profile-flow profile-neurons profile-example-curve"
+                    />
+                    <output for="profile-example-mass" id="profile-example-mass-value" aria-live="off"></output>
+                  </div>
+                </div>
+                <div class="profile-route">
+                  <span>Calculation path</span><strong id="profile-example-route" role="status"></strong>
+                </div>
+              </div>
+              <div class="profile-diagram-toolbar">
+                <div
+                  id="profile-diagram-views"
+                  class="profile-view-switch"
+                  role="group"
+                  aria-label="Profile model diagram"
+                >
+                  <button type="button" data-view="path" aria-pressed="true">Model path</button>
+                  <button type="button" data-view="r" aria-pressed="false">Radius network</button>
+                  <button type="button" data-view="rho" aria-pressed="false">Density network</button>
+                  <button type="button" data-view="T" aria-pressed="false">Temperature network</button>
+                </div>
+                <label for="profile-neuron-window" id="profile-window-label" hidden
+                  >Hidden neurons
+                  <select id="profile-neuron-window"></select
+                ></label>
+              </div>
+              <div
+                id="profile-flow"
+                class="profile-flow"
+                role="group"
+                aria-label="Stages of the profile calculation"
+              ></div>
+              <svg id="profile-neurons" role="img" aria-label="Profile neural network" hidden></svg>
+              <figcaption>
+                <div class="network-inspect">
+                  <label for="profile-trace">Trace connections</label>
+                  <select
+                    id="profile-trace"
+                    aria-controls="profile-flow profile-neurons profile-trace-note"
+                  ></select>
+                </div>
+                <p id="profile-trace-note" role="status"></p>
+              </figcaption>
+            </figure>
+            <details class="method-detail profile-input-detail" id="profile-input-detail">
+              <summary>Planet inputs for this example</summary>
+              <dl id="profile-physical-inputs"></dl>
+            </details>
+            <section class="profile-example-results" aria-labelledby="profile-output-title">
+              <div class="profile-output-head">
+                <h4 id="profile-output-title">Curves for this planet</h4>
+                <span id="profile-output-info"></span>
+              </div>
+              <div id="profile-example-fields" role="group" aria-label="Example output curve"></div>
+              <svg
+                id="profile-example-curve"
+                role="img"
+                tabindex="0"
+                aria-label="Selected interior curve"
+                aria-describedby="profile-transit-value"
+              ></svg>
+              <div class="profile-curve-legend">
+                <span>Final profile</span><span id="profile-seed-key">Neural starting estimate</span>
+                <output id="profile-transit-value" aria-live="off"></output>
+              </div>
+              <p class="method-caption">
+                Each mass is a saved evaluation of the demo’s CPU model. Hover, tap or use the arrow keys on the
+                plot to read a sampled shell. Shell 500 is the base of the envelope.
+              </p>
+            </section>
+          </div>
+          <details class="method-detail">
+            <summary>What the six profiles measure</summary>
+            <dl class="profile-quantities">
+              <div>
+                <dt>Radius <span>R⊕</span></dt>
+                <dd>Distance from the centre at each enclosed mass.</dd>
+              </div>
+              <div>
+                <dt>Pressure <span>GPa</span></dt>
+                <dd>Pressure under the weight of the layers above.</dd>
+              </div>
+              <div>
+                <dt>Density <span>kg/m³</span></dt>
+                <dd>Mass per unit volume, including changes at material boundaries.</dd>
+              </div>
+              <div>
+                <dt>Temperature <span>K</span></dt>
+                <dd>Local temperature through the interior and atmosphere.</dd>
+              </div>
+              <div>
+                <dt>Gravity <span>m/s²</span></dt>
+                <dd>Gravitational acceleration from the mass enclosed at each radius.</dd>
+              </div>
+              <div>
+                <dt>Optical depth <span>τ</span></dt>
+                <dd>How opaque the envelope is to radiation above a given level.</dd>
+              </div>
+            </dl>
+          </details>
+          <details class="method-detail">
+            <summary>How coefficients become curves</summary>
+            <p>
+              Numerical planet models supply a mean shape and common patterns of variation, called modes.
+              The neural networks estimate the coefficient of each mode for a particular planet. The radius
+              estimate combines 18 solid modes, 12 envelope modes and a term for the change in slope at the
+              core boundary. A predicted transit radius anchors the outer edge.
+            </p>
+            <p>
+              The density and temperature networks use separate sets of modes for the core, mantle and
+              envelope. Their coefficients reconstruct the logarithm of each field, which is converted
+              back to physical units before the shell equations use it.
+            </p>
+          </details>
+          <h4>What the bands mean in the workspace</h4>
+          <p>
+            In the workspace profile viewer, the solid curve is the weighted mean over the sampled planets.
+            The three bands contain the central 68.3%, 95.45% and 99.73% of the sampled values
+            <em>at each coordinate</em>. Only planets that reach that mass or radius
+            contribute there. A single planet can move between bands along its profile.
+          </p>
+          <p>
+            Click a band to inspect a planet whose curve passes closest to that point. Brushing the posterior
+            adds a second set of curves for the selected interiors.
+          </p>
+          <details class="method-detail">
+            <summary>Coordinates and sampling resolution</summary>
+            <p>
+              The fast radius prediction supplies the transit likelihood during sampling. Each detailed profile
+              has its own transit radius and enclosed-mass coordinates. Five fields use 1,000 interior and
+              atmospheric shells. Optical depth uses the 500 atmosphere levels. Changing between Earth units and
+              fractions reprojects each planet before the bands are calculated.
+            </p>
+            <p>
+              The profile model runs in your browser. It evaluates an initial sample of up to 512 draws and refines it automatically to
+              2,048. <strong>Refine further</strong> requests up to 4,096. Small selections use every retained
+              draw. The viewer reports excluded weight when profiles fall outside the model. The outer bands are
+              especially sensitive to sample size.
+            </p>
+          </details>
+        </section>
+        <section
+          id="method-validation"
+          role="tabpanel"
+          aria-labelledby="method-tab-validation"
+          tabindex="0"
+          hidden
+        >
+          <h3>How closely does the model reproduce the solver?</h3>
+          <p class="method-intro">
+            Each ratio compares a prediction with Interior Lab’s numerical solver for the same planet. A ratio of
+            1.00 means agreement. Ratios below 0.97 or above 1.03 count as errors greater than 3%.
+          </p>
+          <p id="ratio-status" class="small" role="status">Loading the held-out comparisons…</p>
+          <button id="ratio-retry" type="button" class="outline" hidden>Retry validation data</button>
+          <section
+            id="radius-validation-results"
+            class="ratio-section"
+            aria-labelledby="radius-validation-title"
+            hidden
+          >
+            <div class="ratio-heading">
+              <h4 id="radius-validation-title">Transit radius</h4>
+              <label class="ratio-dataset" for="radius-validation-set"
+                >Test set
+                <select id="radius-validation-set">
+                  <option value="independent">Independent interpolation</option>
+                  <option value="interpolation">Interpolation</option>
+                  <option value="thin">Thin envelopes</option>
+                </select>
+              </label>
+            </div>
+            <figure class="ratio-radius-card" aria-labelledby="radius-validation-title">
+              <figcaption class="ratio-headline">
+                <div><strong id="radius-outside-pct">—</strong><span>of planets outside ±3%</span></div>
+                <p id="radius-tail-count" aria-live="polite"></p>
+              </figcaption>
+              <div
+                class="ratio-range"
+                id="radius-validation-range"
+                role="group"
+                aria-label="Transit radius plot range"
+              ></div>
+              <div id="radius-ratio-plot"></div>
+            </figure>
+            <p class="ratio-caption" id="radius-sample-note"></p>
+            <details class="method-detail">
+              <summary>Compare all three radius test sets</summary>
+              <p>
+                Bars give the percentage of planets per bin. Hover over a plot or focus it and use the arrow keys
+                to read a bin. Short ticks under the axis in the wider views mark occupied bins whose bars are
+                less than a pixel tall. The 3% rate always includes the full test set.
+              </p>
+              <div class="ratio-table-wrap">
+                <table class="method-table">
+                  <caption>
+                    Absolute relative error in transit radius
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Test set</th>
+                      <th scope="col">Planets</th>
+                      <th scope="col">Mean</th>
+                      <th scope="col">95th percentile</th>
+                      <th scope="col">Outside ±3%</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ratio-radius-table"></tbody>
+                </table>
+              </div>
+              <p id="ratio-one-note"></p>
+            </details>
+          </section>
+          <aside class="ratio-published" aria-labelledby="published-radius-title">
+            <h4 id="published-radius-title">Published comparison · plaNETic against BICEPS</h4>
+            <p>
+              Egger et al. used a 3% radius-error threshold on validation cases to choose their network
+              architectures. Their separate check against the BICEPS structure solver used 300 posterior
+              structures in each of six panels for the three HIP 29442 planets and two water priors. Median
+              signed radius errors ranged from <strong>−0.13% to +0.11%</strong>. All 16th percentiles were above
+              −0.40% and all 84th percentiles were below +0.60%.
+            </p>
+            <p>
+              The pooled fraction beyond 3% is unreported. Our histograms use held-out planets and Interior Lab’s
+              own reference solver.
+              <a href="https://doi.org/10.1051/0004-6361/202450472">Egger et al. (2024), §4.2.3 and Fig. 5</a>
+            </p>
+          </aside>
+          <section
+            id="profile-validation-results"
+            class="ratio-section"
+            aria-labelledby="profile-validation-title"
+            hidden
+          >
+            <div class="ratio-heading">
+              <h4 id="profile-validation-title">Interior profile errors</h4>
+              <div
+                class="ratio-range"
+                id="profile-validation-range"
+                role="group"
+                aria-label="Interior profile plot range"
+              ></div>
+            </div>
+            <p class="ratio-caption" id="profile-sample-note"></p>
+            <div class="ratio-profile-grid" id="profile-ratio-plots"></div>
+            <details class="method-detail">
+              <summary>How shells are matched and counted</summary>
+              <p>
+                Each bar shows the percentage of matched shells in a model-to-solver ratio bin, giving every
+                planet equal total weight. A planet counts once as having an outlying shell if at least one
+                matched shell exceeds 3% error in either direction. These tests include the deployed profile
+                model’s physical corrections and numerical fallback.
+              </p>
+              <p>
+                Solid interiors have identical enclosed-mass coordinates in the model and solver. Envelope values
+                are interpolated linearly at the solver’s enclosed mass within the common domain. The two sides
+                of the mantle–envelope interface are compared separately. Optical depth uses only the envelope.
+                Radius and gravity are both zero at the centre, so their central ratios are undefined. A planet
+                enters a field’s rate when it has at least one matched shell. Other exclusions include nonfinite
+                values and unavailable profiles.
+              </p>
+              <div class="ratio-table-wrap">
+                <table class="method-table">
+                  <caption>
+                    Shell coverage on the solver grid
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Profile</th>
+                      <th scope="col">Matched</th>
+                      <th scope="col">Zero reference</th>
+                      <th scope="col">Outside overlap</th>
+                      <th scope="col">Other exclusions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ratio-coverage-table"></tbody>
+                </table>
+              </div>
+            </details>
+          </section>
+          <p>
+            These comparisons measure agreement with a numerical solver. Uncertainty in an inferred composition
+            also depends on the observations, the assumed materials and the prior.
+          </p>
+          <h4>Where the model applies</h4>
+          <p>
+            The calibrated range is <strong>0.5–15 Earth masses</strong> and <strong>300–2,400 K</strong> in
+            equilibrium temperature. Thin envelopes and water condensation in cooler planets are harder to
+            reproduce. The cooling calculation uses ages between 0.1 and 10 billion years.
+          </p>
+          <details class="method-detail">
+            <summary>Whole-curve validation on native shells</summary>
+            <p>
+              Whole-curve scores use the native shell indices for each of the 1,024 held-out planets. The ratio
+              histograms above align individual shells by enclosed mass. The mean relative error over a whole
+              curve was 0.00030% for radius and 0.00052% for gravity, using the ratio of the error norm to the
+              reference curve’s norm. For the other four fields, the root-mean-square fractional error across
+              shells averaged from 0.00094% (pressure) to 0.00111% (density).
+            </p>
+            <p>
+              These results include the model’s physical corrections. Large inconsistencies in the reconstructed
+              shells can trigger a numerical structure calculation.
+            </p>
+          </details>
+          <h4>Scientific background</h4>
+          <p>
+            The composition sampling follows the water-rich, stellar-abundance assumptions used by plaNETic.
+            <a href="https://doi.org/10.1051/0004-6361/202450472"
+              >Egger et al. (2024), the interiors of the HIP 29442 planets</a
+            >
+          </p>
+          <details class="method-detail">
+            <summary>How to read the system diagram</summary>
+            <p>
+              With <strong>True scale</strong> on, body radii and orbital semimajor axes share a single linear
+              scale. Switching it off enlarges the planets and spreads their orbits logarithmically. The AU ruler
+              follows the orbital scale. The star’s colour follows its effective temperature. Rotation and
+              surface patterns are illustrative.
+            </p>
+            <p id="stellar-display-status" class="small">
+              The photosphere uses the SDR renderer in this browser.
+            </p>
+          </details>
+        </section>
+      </div>
+    </dialog>
+  </body>
+</html>
