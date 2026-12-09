@@ -4,14 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Interior Lab · Planet inference</title>
+</head>
+<body>
+<p id="note">Opening the current version of Interior Lab…</p>
+<p><a id="home" href="/">Open Interior Lab</a></p>
 <script>
-// The address of an earlier release, or one this site does not have: the current page, with the query and the fragment kept.
+// An address this site no longer has, such as the folder of an earlier release. The current release is asked from the
+// root page past every cache, and the browser goes straight to its folder with the query and the fragment kept. A copy
+// of the root page that a browser still holds can name a release that is gone; going through it would come back here.
 (function () {
   var path = location.pathname, at = path.indexOf('/_app/');
   var root = at >= 0 ? path.slice(0, at + 1) : /\.github\.io$/.test(location.hostname) ? '/' + path.split('/')[1] + '/' : '/';
-  if (path !== root) location.replace(root + location.search + location.hash);
+  var here = at >= 0 ? path.slice(at + 6).split('/')[0] : '';
+  var tail = location.search + location.hash, tries = 0;
+  document.getElementById('home').href = root;
+  function look() {
+    fetch(root + '?fresh=' + Date.now(), { cache: 'no-store' })
+      .then(function (answer) { return answer.text(); })
+      .then(function (text) {
+        var found = /_app\/([0-9a-f]{16})\//.exec(text);
+        if (found && found[1] !== here) location.replace(root + '_app/' + found[1] + '/' + tail);
+        else again();
+      })
+      .catch(again);
+  }
+  // The release the site names is not served yet: a new one is being put in place. Ask again shortly, a few times.
+  function again() {
+    if (++tries > 12) document.getElementById('note').textContent = 'Interior Lab is being updated. Please try again in a minute.';
+    else setTimeout(look, 5000);
+  }
+  look();
 })();
 </script>
-</head>
-<body><p>This address is no longer in use. <a href="./">Open Interior Lab</a></p></body>
+</body>
 </html>
