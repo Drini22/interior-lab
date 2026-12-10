@@ -19,12 +19,18 @@ export async function loadProfileModel() {
   return { module: await WebAssembly.compile(code), data };
 }
 
-export async function openProfileEngine({ module, data }) {
+// The engine itself, its tables loaded: for the graphics card's helper (gpu-profiles.mjs), which calls its exports.
+export async function openProfileExports({ module, data }) {
   const { exports: w } = await WebAssembly.instantiate(module, {});
   const at = w.p18_alloc(data.length);
   new Uint8Array(w.memory.buffer, at, data.length).set(data);
   if (w.p18_init(at, data.length) !== 0 || w.p18_record_bytes() !== recordBytes)
     throw Error('The profile model and its tables do not match.');
+  return w;
+}
+
+export async function openProfileEngine(model) {
+  const w = await openProfileExports(model);
   const input = w.p18_alloc(72),
     output = w.p18_alloc(recordBytes);
   // One planet from its nine physical inputs: the record of the model, copied into ``records`` at ``offset``.

@@ -30,12 +30,19 @@ export class Shard {
   systemBlock({ first, stars }) {
     return drawSystemBlock(this.engine, this.systemMembers, first, stars);
   }
-  begin({ obs, proposal, head, headIds, solarInJupiter }) {
+  begin({ obs, proposal, head, headIds, solarInJupiter, lenient = false }) {
     this.release();
     this.obs = obs;
     this.solarInJupiter = solarInJupiter;
     this.engine.install(obs, proposal);
+    // Rows drawn by the graphics card are replayed although the engine may find one just outside a bound.
+    this.engine.lenient(lenient);
     this.blocks = head ? [{ first: 0, rows: head, ids: headIds }] : [];
+  }
+  // Rows drawn elsewhere (the graphics card) for ranges of stars: kept as if this worker had drawn them.
+  adopt({ blocks }) {
+    this.blocks.push(...blocks);
+    return blocks.length;
   }
   sample({ first, end, adaptive }) {
     const reports = [];

@@ -1,6 +1,6 @@
 import { SystemView, wholeSystems, planetFields, starFields, measurements } from './system-view.mjs';
 import { fields, fromCase, parameters, temperature, validate } from './measurements.mjs';
-import { HOST, Posterior, variables, valueText, number } from './posterior.mjs';
+import { HOST, Posterior, variables, valueText, number, selectedRows } from './posterior.mjs';
 import { hostFields, systemBudgets } from './system-posterior.mjs';
 import { CpuActivity } from './activity.mjs';
 import { setupMethod } from './method.mjs';
@@ -9,6 +9,7 @@ import { showSolarObservations } from './solar-observations.mjs';
 import { InteriorProfiles } from './profile-view.mjs';
 import { MeasurementSlider } from './measurement-slider.mjs';
 import { OrbitMap } from './orbit-map.mjs';
+import { followPage } from './side-column.mjs';
 import { summarizeIndexed } from './parallel-summary.mjs';
 import { hostForDraw, hostForRows, retainedHostWeights, singleSystemSummary } from './single-hosts.mjs';
 const $ = (id) => document.getElementById(id);
@@ -88,6 +89,52 @@ const SETTLE_MS = 200, // rest of a knob before the full run
   PATIENT_MS = 400, // the same for the full run after the knob has rested
   STALL_MS = 1500, // a run with no picture by then no longer holds back the next value
   FOLLOW_MS = 70; // the length a run of several planets is given while a knob moves
+// Graphics-card mode: a switch of the activity panel, offered when the sampling worker finds a WebGPU adapter. The
+// processor's workers stay the reference; with the switch on, sampling runs on the card (gpu-sampler.mjs).
+const GPU_KEY = 'interior-lab-gpu';
+const graphics = { available: false, wanted: false, name: '', reason: 'Checking for WebGPU…', failure: '', profiles: null };
+try {
+  graphics.wanted = localStorage.getItem(GPU_KEY) === 'on';
+} catch {}
+const onCard = () => graphics.available && graphics.wanted;
+function showGraphics() {
+  const control = $('gpu-switch');
+  control.disabled = !graphics.available;
+  control.checked = onCard();
+  text(
+    'gpu-description',
+    !graphics.available
+      ? 'Not available. ' + graphics.reason
+      : onCard()
+        ? (graphics.profiles?.available === false
+            ? 'Sampling on ' + graphics.name + '; the profiles stay on the processor (' + graphics.profiles.reason + ').'
+            : 'Sampling and interior profiles on ' + graphics.name + '.') +
+          ' Its numbers are those of the processor to about five digits, not bit for bit.'
+        : graphics.failure
+          ? 'Switched off, the processor took over: ' + graphics.failure
+          : 'Off. Available: ' + graphics.name + '.',
+  );
+  activity.mode(onCard());
+  profiles.card = onCard();
+}
+profiles.onCard = (status) => {
+  graphics.profiles = status;
+  showGraphics();
+};
+function graphicsStatus(status) {
+  const was = onCard();
+  // The card failed during a run: the workers finished it, and the mode is off until it is switched on again.
+  if (status.failed) {
+    graphics.wanted = false;
+    graphics.failure = status.reason ?? 'the graphics card failed';
+  }
+  graphics.available = status.available;
+  graphics.name = status.name ?? graphics.name;
+  graphics.reason = status.reason ?? '';
+  showGraphics();
+  // The card became available with the switch remembered on: the posterior on screen is sampled again on the card.
+  if (!was && onCard() && state.v) changed(true);
+}
 let live = false,
   settleTimer = null,
   flight = null,
@@ -537,6 +584,7 @@ function launch() {
     ...job,
     id,
     view,
+    gpu: onCard(),
     profiles: !job.live,
     member: plot?.member,
     context: overview.joint ? profileId() : undefined,
@@ -687,6 +735,7 @@ function changed(immediate = false, keep = false) {
     state.budget,
     K,
     inputsValid,
+    onCard(),
   );
   state.finalSnapshot = false;
   if (!knob || err) updateHistogramReference();
@@ -727,12 +776,12 @@ function changed(immediate = false, keep = false) {
   if (immediate) launch();
   else pace();
 }
-function showSingleSelection(summary, weights) {
+function showSingleSelection(summary, weights, moments = true) {
   const hosts = state.singleHosts;
   if (!hosts || !overview.base) return;
   const selected =
     summary && weights
-      ? singleSystemSummary(hosts, overview.focus, summary, weights, overview.base)
+      ? singleSystemSummary(hosts, overview.focus, summary, weights, overview.base, moments)
       : null;
   overview.update(overview.base, selected, selectionSource());
 }
@@ -822,7 +871,8 @@ function showResult(r) {
       state.resolved = { revision: r.revision, selection: r.selection ?? state.baseSummary };
       if (overview.joint) overview.update(overview.base, r.systemSelected, selectionSource());
       else showSingleSelection(r.selection, r.selectedHostWeights);
-      renderSelection(state.resolved.selection, !!overview.dragging);
+      // An answer of the sampler arrives between frames: the plots are painted with the next one, not a second time now.
+      renderSelection(state.resolved.selection, !!overview.dragging, false);
     }
     return;
   }
@@ -1043,6 +1093,12 @@ function askSelection() {
     view: currentView(),
   });
 }
+// What the plots display beyond the histograms. A brush that moves works out nothing else.
+function shownStatistics() {
+  let moments = false;
+  for (const chart of overview.plots()) moments ||= chart.showCorrelation && !chart.compact;
+  return { quantiles: overview.markers.median || overview.markers.interval, moments };
+}
 function updateSelection(dragging = false) {
   if (state.data?.n && (pendingRun || state.displayedRun !== state.id)) return;
   const active = state.filters.length || state.brush;
@@ -1052,9 +1108,14 @@ function updateSelection(dragging = false) {
     renderSelection(state.baseSummary);
     return;
   }
-  if (state.lookup && state.resolved?.revision !== state.revision) {
+  // The summary of a brush that moved is completed once it rests.
+  if (
+    state.lookup &&
+    (state.resolved?.revision !== state.revision || (state.resolved.selection?.partial && !dragging))
+  ) {
+    const shown = dragging ? shownStatistics() : null;
     const subset = state.lookup.selection(state.filters, state.brush);
-    const selected = summarizeIndexed(state.lookup, subset, state.baseSummary);
+    const selected = summarizeIndexed(state.lookup, subset, state.baseSummary, shown);
     state.resolved = {
       revision: state.revision,
       selection: selected,
@@ -1065,8 +1126,9 @@ function updateSelection(dragging = false) {
         state.lookup.drawIds,
         state.lookup.weights,
         subset.mask,
+        selectedRows(subset),
       );
-      showSingleSelection(selected, weights);
+      showSingleSelection(selected, weights, !shown || shown.moments);
     }
   }
   if (state.resolved?.revision === state.revision) {
@@ -1076,7 +1138,7 @@ function updateSelection(dragging = false) {
   askSelection();
   renderSelection(null, dragging);
 }
-function renderSelection(exact, dragging = false) {
+function renderSelection(exact, dragging = false, now = dragging) {
   const d = state.data;
   const active = !!state.filters.length || !!state.brush;
   const cloudSelection = d?.n
@@ -1111,7 +1173,7 @@ function renderSelection(exact, dragging = false) {
             (state.filters.length === 1 ? '' : 's')
           : 'Full posterior',
   );
-  if (dragging) plot.flush();
+  if (now) plot.flush();
   actions();
 }
 function actions() {
@@ -1335,6 +1397,15 @@ function events() {
     state.budget = $('budget').value;
     changed(true);
   };
+  $('gpu-switch').onchange = () => {
+    graphics.wanted = $('gpu-switch').checked;
+    graphics.failure = '';
+    try {
+      localStorage.setItem(GPU_KEY, graphics.wanted ? 'on' : 'off');
+    } catch {}
+    showGraphics();
+    changed(true);
+  };
   $('locate-planet').onclick = () => {
     overview.showMatrix(overview.focus);
     plot.flush();
@@ -1369,9 +1440,11 @@ function startSampler() {
   clearTimeout(displayFrame);
   next.onmessage = ({ data }) => {
     if (next !== worker) return;
+    if (data.type === 'gpu-status') return graphicsStatus(data);
     if (data.type === 'snapshot' && data.id === state.id) clearTimeout(displayFrame);
     showResult(data);
   };
+  next.postMessage({ type: 'gpu-probe' });
   next.onerror = (e) => {
     if (next === worker)
       showResult({
@@ -1415,6 +1488,7 @@ async function start() {
   $('budget').disabled = false;
 }
 setupMethod();
+followPage();
 start().catch((e) => {
   engineStatus('Sampler unavailable');
   activity.sampling('Unavailable', 'error', null, e.message);

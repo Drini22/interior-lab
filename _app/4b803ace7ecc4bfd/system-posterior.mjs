@@ -121,11 +121,14 @@ export function hostDistribution(values, order, weights, total, limits) {
   return { limits, hist, quantiles: q, weight: total, mean: total ? meanSum / total : NaN };
 }
 
-export function summarizeHost(columns, order, weights, total, base) {
+// ``moments``: false leaves the correlation moments out (a brush that moves while no plot displays them).
+export function summarizeHost(columns, order, weights, total, base, moments = true) {
+  let hosts = 0;
+  for (let i = 0; i < weights.length; i++) if (weights[i] > 0) hosts++;
   return {
     host: columns.map((col, j) => hostDistribution(col, order[j], weights, total, base?.host[j].limits)),
-    hosts: weights.reduce((count, w) => count + Number(w > 0), 0),
-    hostMoments: pairMoments(columns, weights),
+    hosts,
+    hostMoments: moments ? pairMoments(columns, weights) : null,
   };
 }
 
