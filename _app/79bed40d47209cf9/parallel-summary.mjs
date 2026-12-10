@@ -1,4 +1,4 @@
-import { DISPLAY_DRAWS, HISTOGRAM_BINS, paddedDomain, variables } from './posterior.mjs';
+import { DISPLAY_DRAWS, HISTOGRAM_BINS, paddedDomain, selectedRows, variables } from './posterior.mjs';
 import { pairMoments, poolMoments } from './correlations.mjs';
 // A float32 coordinate has a finite ordered set of values. Each CDF question is answered
 // independently in every shard. The smallest value whose summed weight reaches p is the
@@ -166,11 +166,20 @@ export function indexedSummary(d, filters, brush, base = null) {
   return summarizeIndexed(d, d.selection(filters, brush), base);
 }
 
-export function summarizeIndexed(d, s, base) {
+// ``shown`` (a selection inside known limits only): the percentiles and the correlation moments are left out
+// unless it asks for them. A brush that moves needs the histograms at every frame, the rest only when a plot
+// displays it; the summary is then marked ``partial`` and is completed when the brush rests.
+export function summarizeIndexed(d, s, base, shown = null) {
   const limits = base?.limits ?? [],
-    quantiles = [];
+    quantiles = [],
+    partial = !!(base && shown && !(shown.quantiles && shown.moments)),
+    rows = selectedRows(s);
   for (let v = 0; v < variables.length; v++) {
     const levels = base ? [0.16, 0.5, 0.84] : [0.0025, 0.16, 0.5, 0.84, 0.9975];
+    if (partial && !shown.quantiles) {
+      quantiles.push(levels.map(() => NaN));
+      continue;
+    }
     const q = d.quantiles(v, levels, s.mask, s.weight);
     quantiles.push(base ? q : q.slice(1, 4));
     if (!base) limits.push(d.n ? paddedDomain(v, q[0], q.at(-1)) : [0, 1]);
@@ -178,9 +187,10 @@ export function summarizeIndexed(d, s, base) {
   d.limits = limits;
   return {
     ...compactSelection(s, d.total),
-    moments: pairMoments(d.columns, d.weights, s.mask),
+    moments: partial && !shown.moments ? null : pairMoments(d.columns, d.weights, s.mask, rows),
     limits,
     quantiles,
-    hist: limits.map((_, v) => d.histogram(v, HISTOGRAM_BINS, s.mask)),
+    hist: limits.map((_, v) => d.histogram(v, HISTOGRAM_BINS, s.mask, limits[v], rows)),
+    ...(partial ? { partial } : null),
   };
 }

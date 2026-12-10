@@ -100,6 +100,20 @@ export async function openEngine(manifest, weights, moduleBytes) {
     sample(first, stars, draws = SINGLE_DRAWS, seed = SEED) {
       return sampled(w.sample(first, stars, draws, seed));
     },
+    // Replays of draws retained by the graphics card: a draw just inside a bound there may be just outside here.
+    lenient: (flag) => w.set_lenient(Number(!!flag)),
+    // Twelve single-precision numbers per star for the sampler on the graphics card.
+    starTable(obs, hosts) {
+      const stars = hosts.length / 6,
+        bytes = stars * 12 * Float32Array.BYTES_PER_ELEMENT,
+        out = w.allocate(bytes);
+      try {
+        using(obs, (o) => using(hosts, (h) => w.star_table(o, h, stars, out)));
+        return new Float32Array(w.memory.buffer, out, stars * 12).slice();
+      } finally {
+        w.release(out, bytes);
+      }
+    },
     hosts(obs, first, stars, seed = SEED) {
       if (!stars) return new Float64Array();
       const bytes = stars * 6 * Float64Array.BYTES_PER_ELEMENT,

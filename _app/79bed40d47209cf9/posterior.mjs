@@ -8,10 +8,15 @@ export const variables = [
   { name: 'Radius', unit: 'R⊕', kind: 'radius' },
   { name: 'Temperature', unit: 'K', kind: 'teq' },
 ];
+// toLocaleString builds a formatter at every call: one is kept per number of digits.
+const formats = new Map();
 export function number(x, digits = 2) {
   if (!Number.isFinite(x)) return '—';
   if (x !== 0 && Math.abs(x) < 0.01) return Number(x.toPrecision(2)).toString();
-  return x.toLocaleString('en-US', { maximumFractionDigits: digits });
+  let format = formats.get(digits);
+  if (!format)
+    formats.set(digits, (format = new Intl.NumberFormat('en-US', { maximumFractionDigits: digits })));
+  return format.format(x);
 }
 export function valueText(v, x) {
   if (!Number.isFinite(x)) return '—';
@@ -48,6 +53,93 @@ export function containsPosition(brush, x, y) {
     if (ya > y !== yb > y && x < ((xb - xa) * (y - ya)) / (yb - ya) + xa) inside = !inside;
   }
   return inside;
+}
+// The polygon test of containsPosition for many points: the same crossings, counted over the edges
+// that reach the height of the point only. A lasso has hundreds of edges and a point meets a few.
+export function polygonTest(points) {
+  const m = points.length,
+    xa = new Float64Array(m),
+    ya = new Float64Array(m),
+    xb = new Float64Array(m),
+    yb = new Float64Array(m);
+  let lo = Infinity,
+    hi = -Infinity;
+  for (let j = 0, k = m - 1; j < m; k = j++) {
+    xa[j] = points[j][0];
+    ya[j] = points[j][1];
+    xb[j] = points[k][0];
+    yb[j] = points[k][1];
+    lo = Math.min(lo, ya[j]);
+    hi = Math.max(hi, ya[j]);
+  }
+  const crosses = (j, x, y) =>
+    ya[j] > y !== yb[j] > y && x < ((xb[j] - xa[j]) * (y - ya[j])) / (yb[j] - ya[j]) + xa[j];
+  if (m <= 12 || !(hi > lo))
+    return (x, y) => {
+      let inside = false;
+      for (let j = 0; j < m; j++) if (crosses(j, x, y)) inside = !inside;
+      return inside;
+    };
+  const bands = Math.min(256, m),
+    scale = bands / (hi - lo),
+    band = (y) => Math.min(bands - 1, Math.floor((y - lo) * scale)),
+    first = new Int32Array(bands + 1);
+  // An edge is listed in every band between its two ends, so the band of a point holds every edge that crosses its height.
+  for (let j = 0; j < m; j++)
+    for (let b = band(Math.min(ya[j], yb[j])), end = band(Math.max(ya[j], yb[j])); b <= end; b++)
+      first[b + 1]++;
+  for (let b = 0; b < bands; b++) first[b + 1] += first[b];
+  const edges = new Int32Array(first[bands]),
+    next = first.slice(0, bands);
+  for (let j = 0; j < m; j++)
+    for (let b = band(Math.min(ya[j], yb[j])), end = band(Math.max(ya[j], yb[j])); b <= end; b++)
+      edges[next[b]++] = j;
+  return (x, y) => {
+    if (!(y >= lo && y <= hi)) return false;
+    let inside = false;
+    for (let b = band(y), e = first[b], end = first[b + 1]; e < end; e++)
+      if (crosses(edges[e], x, y)) inside = !inside;
+    return inside;
+  };
+}
+// One area as a test of row i: the answer of contains(), with its columns and its polygon looked up once.
+function rowTest(area, columns, peers, host) {
+  const { xmin, xmax, ymin, ymax, x: ax, y: ay } = area,
+    inside = ay !== null && area.polygon ? polygonTest(area.polygon) : null;
+  if (area.member === HOST) {
+    if (!host) return () => false;
+    return (i) => {
+      const x = host(ax, i);
+      if (x < xmin || x > xmax) return false;
+      if (ay === null) return true;
+      const y = host(ay, i);
+      if (y < ymin || y > ymax) return false;
+      return !inside || inside(x, y);
+    };
+  }
+  const source = area.member == null ? columns : peers?.[area.member];
+  if (!source) return () => false;
+  const xs = source[ax],
+    ys = ay === null ? null : source[ay];
+  return (i) => {
+    const x = xs[i];
+    if (x < xmin || x > xmax) return false;
+    if (!ys) return true;
+    const y = ys[i];
+    if (y < ymin || y > ymax) return false;
+    return !inside || inside(x, y);
+  };
+}
+// The rows of a selection in ascending order, listed once: its statistics then visit the selected rows only.
+export function selectedRows(s) {
+  if (!s?.mask) return null;
+  if (!s.rows) {
+    const mask = s.mask,
+      rows = new Int32Array(s.count);
+    for (let i = 0, k = 0; k < rows.length; i++) if (mask[i]) rows[k++] = i;
+    s.rows = rows;
+  }
+  return s.rows;
 }
 // Sort float32 coordinates by their ordered IEEE bits. This also handles negative log-gas values.
 // Four linear passes avoid a comparator sort for the million-row Atlas budget.
@@ -150,32 +242,47 @@ export class Posterior {
   selection(filters, brush) {
     if (!filters.length && !brush)
       return { mask: null, weight: this.total, count: this.n, probability: 1, meanSums: this.meanSums };
-    const mask = new Uint8Array(this.n),
-      meanSums = variables.map(() => 0);
+    const n = this.n,
+      mask = new Uint8Array(n),
+      meanSums = variables.map(() => 0),
+      weights = this.weights,
+      values = this.columns.map((col, v) => (v === 3 ? this.gasPercent : col)),
+      tests = filters.map((f) => rowTest(f.area, this.columns, this.peers, this.host)),
+      exclude = filters.map((f) => f.exclude),
+      picked = brush ? rowTest(brush, this.columns, this.peers, this.host) : null;
     let weight = 0,
       count = 0;
-    for (let i = 0; i < this.n; i++) {
-      if (filters.some((f) => contains(f.area, this.columns, i, this.peers, this.host) === f.exclude))
-        continue;
-      if (brush && !contains(brush, this.columns, i, this.peers, this.host)) continue;
-      const w = this.weights[i];
+    rows: for (let i = 0; i < n; i++) {
+      for (let j = 0; j < tests.length; j++) if (tests[j](i) === exclude[j]) continue rows;
+      if (picked && !picked(i)) continue;
+      const w = weights[i];
       mask[i] = 1;
       weight += w;
       count++;
-      for (let v = 0; v < variables.length; v++)
-        meanSums[v] += w * (v === 3 ? this.gasPercent[i] : this.columns[v][i]);
+      for (let v = 0; v < values.length; v++) meanSums[v] += w * values[v][i];
     }
     return { mask, weight, count, meanSums, probability: this.total ? weight / this.total : 0 };
   }
-  histogram(v, bins, mask = null, limits = this.domain(v)) {
+  // ``rows``: the selected rows in ascending order (selectedRows), visited instead of testing the mask on every row.
+  histogram(v, bins, mask = null, limits = this.domain(v), rows = null) {
     const [lo, hi] = limits,
       scale = bins / (hi - lo),
-      out = new Float64Array(bins * 3);
-    for (let i = 0; i < this.n; i++) {
-      if (mask && !mask[i]) continue;
-      const b = Math.floor((this.columns[v][i] - lo) * scale);
-      if (b >= 0 && b < bins) out[b * 3 + this.groups[i]] += this.weights[i];
-    }
+      out = new Float64Array(bins * 3),
+      col = this.columns[v],
+      groups = this.groups,
+      weights = this.weights;
+    if (rows)
+      for (let k = 0; k < rows.length; k++) {
+        const i = rows[k],
+          b = Math.floor((col[i] - lo) * scale);
+        if (b >= 0 && b < bins) out[b * 3 + groups[i]] += weights[i];
+      }
+    else
+      for (let i = 0; i < this.n; i++) {
+        if (mask && !mask[i]) continue;
+        const b = Math.floor((col[i] - lo) * scale);
+        if (b >= 0 && b < bins) out[b * 3 + groups[i]] += weights[i];
+      }
     return out;
   }
   // A mask belongs to shared realization IDs. Its moments belong to one planet.

@@ -36,8 +36,12 @@ export function joinHostWeights(stars, parts) {
   for (const { first, totals } of parts) result.set(totals, first);
   return result;
 }
-export function retainedHostWeights(stars, ids, weights, mask) {
-  return joinHostWeights(stars, [hostWeightBlock(ids, weights, mask)]);
+// ``rows``: the rows of the mask in ascending order, visited instead of testing the mask on every row.
+export function retainedHostWeights(stars, ids, weights, mask, rows = null) {
+  if (!rows) return joinHostWeights(stars, [hostWeightBlock(ids, weights, mask)]);
+  const result = new Float64Array(stars);
+  for (let k = 0; k < rows.length; k++) result[hostForDraw(ids[rows[k]])] += weights[rows[k]];
+  return result;
 }
 export function hostCatalogue(engine, obs, stars, solarInJupiter, weights) {
   const raw = engine.hosts(obs, 0, stars);
@@ -47,10 +51,11 @@ export function hostCatalogue(engine, obs, stars, solarInJupiter, weights) {
   const order = columns.map((col) => Uint32Array.from(col, (_, i) => i).sort((a, b) => col[a] - col[b]));
   return { columns, order, weights };
 }
-export function singleSystemSummary(catalogue, key, planet, weights, base) {
-  const total = weights.reduce((sum, w) => sum + w, 0);
+export function singleSystemSummary(catalogue, key, planet, weights, base, moments = true) {
+  let total = 0;
+  for (let i = 0; i < weights.length; i++) total += weights[i];
   return {
     members: { [key]: planet },
-    ...summarizeHost(catalogue.columns, catalogue.order, weights, total, base),
+    ...summarizeHost(catalogue.columns, catalogue.order, weights, total, base, moments),
   };
 }

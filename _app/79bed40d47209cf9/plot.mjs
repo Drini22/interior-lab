@@ -2,51 +2,162 @@ import { chartColors } from './chart-colors.mjs';
 import { pairFit } from './correlations.mjs';
 import { variables, number, histogramMean, valueText, containsPosition } from './posterior.mjs';
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
-// Rasterize the same probability-weighted dots into a transparent layer in one canvas upload.
-// Subpixel coverage and source-over blending preserve the density of overlapping draws.
-function scatterLayer(c, data, mask, narrow, dpr) {
-  const ui = chartColors(),
-    scatterRGB = data.groups ? ui.scatter : ui.hostScatter;
-  const cv = document.createElement('canvas');
-  cv.width = Math.max(1, Math.round(c.w * dpr));
-  cv.height = Math.max(1, Math.round(c.h * dpr));
-  const ctx = cv.getContext('2d'),
-    image = ctx.createImageData(cv.width, cv.height),
-    rgba = image.data;
-  const width = cv.width,
-    height = cv.height,
-    sx = width / (c.xmax - c.xmin),
-    sy = height / (c.ymax - c.ymin);
-  const xx = data.columns[c.x],
-    yy = data.columns[c.y],
-    size = (narrow ? 1.25 : 1.65) * dpr;
-  for (let group = mask ? -1 : 0; group < scatterRGB.length - 1; group++) {
-    const [r, g, b] = scatterRGB[group + 1],
-      opacity = group < 0 ? 0.36 : 0.48;
-    for (const i of data.cloud) {
-      if ((mask && !mask[i] ? -1 : (data.groups?.[i] ?? 0)) !== group) continue;
-      const x = (xx[i] - c.xmin) * sx - 0.75 * dpr,
-        y = (c.ymax - yy[i]) * sy - 0.75 * dpr;
-      const right = Math.min(width, Math.ceil(x + size)),
-        bottom = Math.min(height, Math.ceil(y + size));
-      for (let iy = Math.max(0, Math.floor(y)); iy < bottom; iy++) {
+// The dots of one panel. Each draw is a small translucent square with subpixel coverage, and squares
+// laid over each other keep the density of overlapping draws.
+//
+// Squares of one colour give the alpha 1 − Π(1 − aᵢ) in whatever order they are laid, so a pixel needs
+// one number per colour, Σ −ln(1 − aᵢ): one for the draws outside the selection and one for each
+// envelope group inside it. A draw that enters or leaves the selection moves its square from one sum to
+// another, and only the pixels under it are composed again. A brush that moves therefore costs the draws
+// it gains or loses, not the whole cloud.
+const SUM_UNIT = 1 << 18, // the sums are fixed-point integers: what is added is later removed exactly
+  COVER_STEPS = 1024,
+  CLEAR_STEPS = 8 * 1024; // exp(−8) is below half a level of an 8-bit alpha
+const squareSums = (opacity) =>
+  Int32Array.from({ length: COVER_STEPS + 1 }, (_, k) =>
+    Math.round(-Math.log(1 - (opacity * k) / COVER_STEPS) * SUM_UNIT),
+  );
+const OUTSIDE = squareSums(0.36),
+  INSIDE = squareSums(0.48);
+// What a sum lets through, by steps of 1/1024.
+const CLEAR = Float64Array.from({ length: CLEAR_STEPS + 1 }, (_, k) =>
+  k < CLEAR_STEPS ? Math.exp(-k / 1024) : 0,
+);
+let touched = new Uint8Array(0),
+  changed = new Int32Array(0);
+const NOTHING = new Uint8Array(0); // the mask of an empty selection
+const spare =
+  globalThis.requestIdleCallback?.bind(globalThis) ??
+  ((work) => {
+    const end = performance.now() + 60;
+    return setTimeout(() => work({ timeRemaining: () => end + 6 - performance.now() }), 60);
+  });
+
+export class DotPanel {
+  constructor(c, data, narrow, dpr, colors) {
+    const cv = (this.canvas = document.createElement('canvas'));
+    const width = (this.width = cv.width = Math.max(1, Math.round(c.w * dpr))),
+      height = (this.height = cv.height = Math.max(1, Math.round(c.h * dpr)));
+    this.ctx = cv.getContext('2d');
+    this.image = this.ctx.createImageData(width, height);
+    this.colors = Float64Array.from(colors.flat());
+    this.kinds = colors.length; // outside the selection, then one per group
+    this.sums = new Int32Array(width * height * this.kinds);
+    this.size = (narrow ? 1.25 : 1.65) * dpr;
+    this.data = data;
+    const n = data.cloud.length,
+      sx = width / (c.xmax - c.xmin),
+      sy = height / (c.ymax - c.ymin),
+      xx = data.columns[c.x],
+      yy = data.columns[c.y];
+    this.left = new Float64Array(n);
+    this.top = new Float64Array(n);
+    this.kind = new Uint8Array(n);
+    this.drawn = new Int8Array(n).fill(-1); // the sum each draw is in now
+    data.cloud.forEach((i, k) => {
+      this.left[k] = (xx[i] - c.xmin) * sx - 0.75 * dpr;
+      this.top[k] = (c.ymax - yy[i]) * sy - 0.75 * dpr;
+      this.kind[k] = 1 + (data.groups?.[i] ?? 0);
+    });
+    this.mask = undefined;
+    if (touched.length < width * height) {
+      touched = new Uint8Array(width * height);
+      changed = new Int32Array(width * height);
+    }
+    // The picture of every draw is kept apart: clearing a selection shows it at once.
+    this.apply(null);
+    this.plain = document.createElement('canvas');
+    this.plain.width = width;
+    this.plain.height = height;
+    this.plain.getContext('2d').drawImage(cv, 0, 0);
+  }
+  // The picture for this selection: null selects every draw.
+  show(mask) {
+    if (!mask) return this.plain;
+    this.apply(mask);
+    return this.canvas;
+  }
+  // Without a selection on screen the panel is brought to an empty one in spare time: the first frame of the next
+  // brush then moves only the draws inside it, not the whole cloud.
+  rest() {
+    this.apply(NOTHING);
+  }
+  get rested() {
+    return this.mask === NOTHING;
+  }
+  apply(mask) {
+    if (mask === this.mask) return;
+    this.mask = mask;
+    const { left, top, kind, drawn, sums, kinds, size, width, height } = this,
+      cloud = this.data.cloud;
+    let count = 0,
+      x0 = width,
+      y0 = height,
+      x1 = 0,
+      y1 = 0;
+    for (let k = 0; k < drawn.length; k++) {
+      const next = mask && !mask[cloud[k]] ? 0 : kind[k],
+        last = drawn[k];
+      if (next === last) continue;
+      drawn[k] = next;
+      const x = left[k],
+        y = top[k],
+        right = Math.min(width, Math.ceil(x + size)),
+        bottom = Math.min(height, Math.ceil(y + size)),
+        first = Math.max(0, Math.floor(x)),
+        row = Math.max(0, Math.floor(y));
+      // A draw outside the panel, or without a position, leaves these loops empty.
+      if (!(first < right && row < bottom)) continue;
+      const add = next ? INSIDE : OUTSIDE,
+        remove = last ? INSIDE : OUTSIDE;
+      for (let iy = row; iy < bottom; iy++) {
         const vy = Math.min(iy + 1, y + size) - Math.max(iy, y);
-        for (let ix = Math.max(0, Math.floor(x)); ix < right; ix++) {
-          const alpha = opacity * vy * (Math.min(ix + 1, x + size) - Math.max(ix, x));
-          const k = (iy * width + ix) * 4,
-            previous = ((1 - alpha) * rgba[k + 3]) / 255,
-            combined = alpha + previous;
-          const fraction = alpha / combined;
-          rgba[k] += (r - rgba[k]) * fraction;
-          rgba[k + 1] += (g - rgba[k + 1]) * fraction;
-          rgba[k + 2] += (b - rgba[k + 2]) * fraction;
-          rgba[k + 3] = 255 * combined;
+        for (let ix = first; ix < right; ix++) {
+          const cover = (vy * (Math.min(ix + 1, x + size) - Math.max(ix, x)) * COVER_STEPS + 0.5) | 0,
+            p = iy * width + ix;
+          sums[p * kinds + next] += add[cover];
+          if (last >= 0) sums[p * kinds + last] -= remove[cover];
+          if (!touched[p]) {
+            touched[p] = 1;
+            changed[count++] = p;
+          }
         }
       }
+      if (first < x0) x0 = first;
+      if (row < y0) y0 = row;
+      if (right > x1) x1 = right;
+      if (bottom > y1) y1 = bottom;
     }
+    if (!count) return;
+    const rgba = this.image.data,
+      colors = this.colors;
+    for (let j = 0; j < count; j++) {
+      const p = changed[j];
+      touched[p] = 0;
+      // Outside the selection first, then each group over it.
+      let r = 0,
+        g = 0,
+        b = 0,
+        a = 0;
+      for (let q = 0, at = p * kinds; q < kinds; q++) {
+        const sum = sums[at + q];
+        if (!sum) continue;
+        const through = CLEAR[Math.min(CLEAR_STEPS, sum >> 8)],
+          alpha = 1 - through;
+        r = colors[3 * q] * alpha + r * through;
+        g = colors[3 * q + 1] * alpha + g * through;
+        b = colors[3 * q + 2] * alpha + b * through;
+        a = alpha + a * through;
+      }
+      const o = 4 * p,
+        unit = a > 0 ? 1 / a : 0;
+      rgba[o] = r * unit;
+      rgba[o + 1] = g * unit;
+      rgba[o + 2] = b * unit;
+      rgba[o + 3] = 255 * a;
+    }
+    this.ctx.putImageData(this.image, 0, 0, x0, y0, x1 - x0, y1 - y0);
   }
-  ctx.putImageData(image, 0, 0);
-  return cv;
 }
 
 function binWeight(hist, index, groups) {
@@ -247,6 +358,20 @@ export class PairPlot {
     this.resize.disconnect();
     cancelAnimationFrame(this.queued);
     this.drag = null;
+    this.disposed = true;
+  }
+  // See DotPanel.rest: a few panels at a time, while nothing else asks for the main thread.
+  restPanels() {
+    if (this.resting) return;
+    this.resting = spare((time) => {
+      this.resting = null;
+      if (this.disposed || this.drag || this.sel?.mask) return;
+      for (const panel of this.scatter?.layers.values() ?? []) {
+        if (panel.rested) continue;
+        if (time.timeRemaining() < 3) return this.restPanels();
+        panel.rest();
+      }
+    });
   }
   reset() {
     this.data =
@@ -677,7 +802,6 @@ export class PairPlot {
       this.scatter.mode !== ui.mode ||
       this.scatter.limits !== this.comparison?.limits ||
       this.scatter.data !== data ||
-      this.scatter.mask !== sel.mask ||
       this.scatter.width !== cw ||
       this.scatter.height !== ch ||
       this.scatter.dpr !== dpr
@@ -686,7 +810,6 @@ export class PairPlot {
         mode: ui.mode,
         limits: this.comparison?.limits,
         data,
-        mask: sel.mask,
         width: cw,
         height: ch,
         dpr,
@@ -751,10 +874,10 @@ export class PairPlot {
           const key = x * 7 + y;
           let layer = this.scatter.layers.get(key);
           if (!layer) {
-            layer = scatterLayer(c, data, sel.mask, narrow, dpr);
+            layer = new DotPanel(c, data, narrow, dpr, data.groups ? ui.scatter : ui.hostScatter);
             this.scatter.layers.set(key, layer);
           }
-          ctx.drawImage(layer, l, t, cw, ch);
+          ctx.drawImage(layer.show(sel.mask ?? null), l, t, cw, ch);
         }
         const b = this.brush;
         if (
@@ -806,6 +929,7 @@ export class PairPlot {
         }
         ctx.restore();
       }
+    if (!sel.mask && this.scatter.layers.size) this.restPanels();
     if (cv.id === 'plot')
       document.getElementById('draw-edge').hidden =
         this.compact ||

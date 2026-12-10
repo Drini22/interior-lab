@@ -333,6 +333,79 @@ function sharedGrid(domains, support, mode) {
   return Float64Array.from(knots).sort();
 }
 
+// shellAt for coordinates asked in ascending order: the shell found for a planet at the coordinate before is where
+// the search for the next one starts, in place of a search through all its shells. ``low`` and ``high`` hold that
+// place for the solid part and for the envelope of each planet.
+function shellFrom(d, x, start, slot, i, low, high) {
+  if (x < d.left || x > d.right) return false;
+  const xs = d.x,
+    at = x === d.left ? xs[start] : x === d.right ? xs[999] : Math.max(xs[start], Math.min(xs[999], x * d.scale));
+  if (at < xs[start] || at > xs[999]) return false;
+  let left, right;
+  if (at === xs[start]) left = right = start;
+  else if (at === xs[999]) left = right = 999;
+  else {
+    const solid = start === 0 && at <= xs[499],
+      from = solid ? start : Math.max(start, 500),
+      stop = solid ? 500 : 1000;
+    let c = Math.max(from, solid ? low[i] : high[i]);
+    while (c < stop && xs[c] <= at) c++;
+    if (solid) low[i] = c;
+    else high[i] = c;
+    right = c;
+    if (right === stop) left = right = stop - 1;
+    else {
+      left = Math.max(from, right - 1);
+      if (xs[right] === xs[left]) left = right;
+    }
+  }
+  slot.left = left;
+  slot.right = right;
+  slot.t = left === right ? 0 : (at - xs[left]) / (xs[right] - xs[left]);
+  return true;
+}
+
+// The planets present at a coordinate in ascending order of their values, planets of equal value by their number:
+// the order a stable sort of the planets by value gives. From one coordinate to the next a field changes little, so
+// the order of the coordinate before is nearly the new one; it is repaired by insertion instead of sorted afresh.
+// ``order``: the present planets by number; ``trace.order`` and ``trace.count``: the order before, replaced.
+function sortFromBefore(trace, values, order, present, count) {
+  const sorted = trace.order;
+  // Planets that left are dropped; those that came are appended and find their place below.
+  let kept = 0;
+  for (let j = 0; j < trace.count; j++) {
+    const i = sorted[j];
+    if (present[i] === 1) {
+      sorted[kept++] = i;
+      present[i] = 2;
+    }
+  }
+  if (kept < count) for (let j = 0; j < count; j++) if (present[order[j]] === 1) sorted[kept++] = order[j];
+  for (let j = 0; j < count; j++) present[order[j]] = 1;
+  trace.count = count;
+  // More shifts than a fresh sort costs: the order has changed too much (it never does for smooth fields).
+  let budget = 24 * count + 1024;
+  for (let j = 1; j < count; j++) {
+    const i = sorted[j],
+      v = values[i];
+    let q = j - 1;
+    while (q >= 0) {
+      const o = sorted[q],
+        u = values[o];
+      if (u > v || (u === v && o > i)) sorted[q + 1] = o;
+      else break;
+      q--;
+    }
+    sorted[q + 1] = i;
+    budget -= j - 1 - q;
+    if (budget < 0) {
+      sorted.set(order.subarray(0, count));
+      sorted.subarray(0, count).sort((a, b) => values[a] - values[b]);
+      return;
+    }
+  }
+}
+
 // The five whole-planet fields share a native coordinate search, grid and
 // support weights. Optical depth has its own 500-node atmospheric domain.
 async function summarizeGrid(rows, mode, keys, checkpoint) {
@@ -359,29 +432,66 @@ async function summarizeGrid(rows, mode, keys, checkpoint) {
     values: new Float64Array(n),
     columns: profileColumns(x.length),
   }));
-  const order = new Uint32Array(n),
+  // Coordinates are taken by blocks. Within a block every planet is walked through the coordinates in turn (its
+  // shells and its fields are read in a row), then every coordinate is summarized from the block's values. Visiting
+  // all the planets at each coordinate instead made the processor fetch a few scattered numbers of each planet
+  // thousands of times.
+  const BLOCK = 64,
+    order = new Uint32Array(n),
+    present = new Uint8Array(BLOCK * n),
+    // where the search of each planet's shells stands, below and above its interface
+    low = new Uint32Array(n),
+    high = new Uint32Array(n),
     slot = {};
-  for (let k = 0; k < x.length; k++) {
-    if (k % 16 === 0) await checkpoint(k, x.length, start === 0 ? 'interior' : 'atmosphere');
-    let count = 0,
-      weight = 0;
+  for (const trace of traces) {
+    trace.order = new Uint32Array(n); // the planets at the coordinate before, by value
+    trace.count = 0;
+    trace.block = new Float64Array(BLOCK * n);
+  }
+  const blocks = traces.map((trace) => trace.block),
+    ys = traces.map((trace) => trace.ordinates.map((v) => v.y)),
+    scales = traces.map((trace) => Float64Array.from(trace.ordinates, (v) => v.scale));
+  for (let first = 0; first < x.length; first += BLOCK) {
+    const size = Math.min(BLOCK, x.length - first);
     for (let i = 0; i < n; i++) {
-      if (!shellAt(domains[i], x[k], start, slot)) continue;
-      order[count++] = i;
-      weight += weights[i];
-      for (const trace of traces) {
-        const v = trace.ordinates[i];
-        trace.values[i] = valueAtShell(v.y, start, slot) / v.scale;
+      const d = domains[i];
+      for (let j = 0; j < size; j++) {
+        const at = j * n + i;
+        if (!shellFrom(d, x[first + j], start, slot, i, low, high)) {
+          present[at] = 0;
+          continue;
+        }
+        present[at] = 1;
+        const { left, right, t } = slot;
+        for (let q = 0; q < blocks.length; q++) {
+          const y = ys[q][i],
+            v = y[left - start];
+          blocks[q][at] = (v + t * (y[right - start] - v)) / scales[q][i];
+        }
       }
     }
-    const indices = order.subarray(0, count);
-    for (const { columns, values } of traces) {
-      if (!count) {
-        for (const col of Object.values(columns)) col[k] = NaN;
-        continue;
+    for (let j = 0; j < size; j++) {
+      const k = first + j;
+      if (k % 16 === 0) await checkpoint(k, x.length, start === 0 ? 'interior' : 'atmosphere');
+      const here = present.subarray(j * n, (j + 1) * n);
+      let count = 0,
+        weight = 0;
+      for (let i = 0; i < n; i++) {
+        if (!here[i]) continue;
+        order[count++] = i;
+        weight += weights[i];
       }
-      indices.sort((a, b) => values[a] - values[b]);
-      storeColumn(columns, k, weightedProfileColumn(indices, weights, weight, values));
+      for (const trace of traces) {
+        const { columns } = trace;
+        if (!count) {
+          for (const col of Object.values(columns)) col[k] = NaN;
+          trace.count = 0;
+          continue;
+        }
+        const values = trace.block.subarray(j * n, (j + 1) * n);
+        sortFromBefore(trace, values, order, here, count);
+        storeColumn(columns, k, weightedProfileColumn(trace.order.subarray(0, count), weights, weight, values));
+      }
     }
   }
   const result = {};

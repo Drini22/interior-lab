@@ -1,6 +1,6 @@
 import { SystemView, wholeSystems, planetFields, starFields, measurements } from './system-view.mjs';
 import { fields, fromCase, parameters, temperature, validate } from './measurements.mjs';
-import { HOST, Posterior, variables, valueText, number } from './posterior.mjs';
+import { HOST, Posterior, variables, valueText, number, selectedRows } from './posterior.mjs';
 import { hostFields, systemBudgets } from './system-posterior.mjs';
 import { CpuActivity } from './activity.mjs';
 import { setupMethod } from './method.mjs';
@@ -9,6 +9,7 @@ import { showSolarObservations } from './solar-observations.mjs';
 import { InteriorProfiles } from './profile-view.mjs';
 import { MeasurementSlider } from './measurement-slider.mjs';
 import { OrbitMap } from './orbit-map.mjs';
+import { followPage } from './side-column.mjs';
 import { summarizeIndexed } from './parallel-summary.mjs';
 import { hostForDraw, hostForRows, retainedHostWeights, singleSystemSummary } from './single-hosts.mjs';
 const $ = (id) => document.getElementById(id);
@@ -88,6 +89,46 @@ const SETTLE_MS = 200, // rest of a knob before the full run
   PATIENT_MS = 400, // the same for the full run after the knob has rested
   STALL_MS = 1500, // a run with no picture by then no longer holds back the next value
   FOLLOW_MS = 70; // the length a run of several planets is given while a knob moves
+// Graphics-card mode: a switch of the activity panel, offered when the sampling worker finds a WebGPU adapter. The
+// processor's workers stay the reference; with the switch on, sampling runs on the card (gpu-sampler.mjs).
+const GPU_KEY = 'interior-lab-gpu';
+const graphics = { available: false, wanted: false, name: '', reason: 'Checking for WebGPU…', failure: '' };
+try {
+  graphics.wanted = localStorage.getItem(GPU_KEY) === 'on';
+} catch {}
+const onCard = () => graphics.available && graphics.wanted;
+function showGraphics() {
+  const control = $('gpu-switch');
+  control.disabled = !graphics.available;
+  control.checked = onCard();
+  text(
+    'gpu-description',
+    !graphics.available
+      ? 'Not available. ' + graphics.reason
+      : onCard()
+        ? 'Sampling on ' +
+          graphics.name +
+          '. Its draws are those of the processor to about five digits, not bit for bit. Profiles stay on the processor.'
+        : graphics.failure
+          ? 'Switched off, the processor took over: ' + graphics.failure
+          : 'Off. Available: ' + graphics.name + '.',
+  );
+  activity.mode(onCard());
+}
+function graphicsStatus(status) {
+  const was = onCard();
+  // The card failed during a run: the workers finished it, and the mode is off until it is switched on again.
+  if (status.failed) {
+    graphics.wanted = false;
+    graphics.failure = status.reason ?? 'the graphics card failed';
+  }
+  graphics.available = status.available;
+  graphics.name = status.name ?? graphics.name;
+  graphics.reason = status.reason ?? '';
+  showGraphics();
+  // The card became available with the switch remembered on: the posterior on screen is sampled again on the card.
+  if (!was && onCard() && state.v) changed(true);
+}
 let live = false,
   settleTimer = null,
   flight = null,
@@ -99,7 +140,42 @@ let live = false,
 const followStars = () =>
   Math.max(1024, Math.min(systemBudgets.explore, 128 * Math.round((systemRate * FOLLOW_MS) / 128) || 1024));
 let priorJob = null,
+  lastPrior = null, // the prior last sampled for this system, with the axes it was binned on
   stellarInputs;
+// A histogram of equal bins on one pair of limits, put on another: each bin's weight spread evenly over its width.
+function rebinned(values, [lo0, hi0], [lo1, hi1]) {
+  const n = values.length,
+    out = new Float64Array(n),
+    w0 = (hi0 - lo0) / n,
+    w1 = (hi1 - lo1) / n;
+  if (lo0 === lo1 && hi0 === hi1) return values;
+  for (let i = 0; i < n; i++) {
+    const v = values[i];
+    if (!(v > 0)) continue;
+    const a = lo0 + i * w0,
+      b = a + w0;
+    const first = Math.max(0, Math.floor((a - lo1) / w1)),
+      last = Math.min(n - 1, Math.floor((b - lo1) / w1));
+    for (let k = first; k <= last; k++) {
+      const overlap = Math.min(b, lo1 + (k + 1) * w1) - Math.max(a, lo1 + k * w1);
+      if (overlap > 0) out[k] += (v * overlap) / w0;
+    }
+  }
+  return out;
+}
+// The prior sampled before, on the axes of the posterior now shown: what stays on screen until the prior of this run is
+// sampled. Null when it belongs to another system or other planets.
+function keptPrior() {
+  if (!lastPrior || lastPrior.system !== overview.system.id || !(overview.base?.hosts > 0)) return null;
+  const members = {};
+  for (const [key, summary] of Object.entries(overview.base.members)) {
+    const hist = lastPrior.histograms.members[key],
+      from = lastPrior.limits[key];
+    if (!hist || !from || !summary.limits) return null;
+    members[key] = hist.map((values, j) => rebinned(values, from[j], summary.limits[j]));
+  }
+  return { ...lastPrior.histograms, members };
+}
 const COUNT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 function inputNumber(x) {
   return Number.isFinite(x) ? String(Number(x.toPrecision(9))) : '';
@@ -502,6 +578,7 @@ function launch() {
     ...job,
     id,
     view,
+    gpu: onCard(),
     profiles: !job.live,
     member: plot?.member,
     context: overview.joint ? profileId() : undefined,
@@ -652,6 +729,7 @@ function changed(immediate = false, keep = false) {
     state.budget,
     K,
     inputsValid,
+    onCard(),
   );
   state.finalSnapshot = false;
   if (!knob || err) updateHistogramReference();
@@ -692,19 +770,20 @@ function changed(immediate = false, keep = false) {
   if (immediate) launch();
   else pace();
 }
-function showSingleSelection(summary, weights) {
+function showSingleSelection(summary, weights, moments = true) {
   const hosts = state.singleHosts;
   if (!hosts || !overview.base) return;
   const selected =
     summary && weights
-      ? singleSystemSummary(hosts, overview.focus, summary, weights, overview.base)
+      ? singleSystemSummary(hosts, overview.focus, summary, weights, overview.base, moments)
       : null;
   overview.update(overview.base, selected, selectionSource());
 }
 function showResult(r) {
   if (r.id !== state.id) return;
   // While a knob moves on, the picture of the run in flight is still shown; everything else waits for the knob.
-  const following = !!pendingRun?.live && r.type === 'snapshot' && flight?.id === r.id;
+  const following =
+    !!pendingRun?.live && flight?.id === r.id && (r.type === 'snapshot' || r.type === 'comparison-bins');
   if (pendingRun && !following) return;
   if (r.context != null && r.context !== profileId()) return;
   if (r.type === 'comparison-bins') return comparison.receive('current', r);
@@ -722,7 +801,9 @@ function showResult(r) {
       'prior',
       r.error ? { state: 'error', label: 'Prior unavailable', detail: r.error } : null,
     );
-    priorJob = r;
+    priorJob = { ...r, limits: priorJob?.id === r.id ? priorJob.limits : null };
+    if (r.histograms && priorJob.limits)
+      lastPrior = { histograms: r.histograms, limits: priorJob.limits, system: overview.system.id };
     updateHistogramReference();
     return;
   }
@@ -784,7 +865,8 @@ function showResult(r) {
       state.resolved = { revision: r.revision, selection: r.selection ?? state.baseSummary };
       if (overview.joint) overview.update(overview.base, r.systemSelected, selectionSource());
       else showSingleSelection(r.selection, r.selectedHostWeights);
-      renderSelection(state.resolved.selection, !!overview.dragging);
+      // An answer of the sampler arrives between frames: the plots are painted with the next one, not a second time now.
+      renderSelection(state.resolved.selection, !!overview.dragging, false);
     }
     return;
   }
@@ -885,16 +967,24 @@ function showResult(r) {
 
   if (sameRevision) renderSelection(r.selection ?? r.base);
   else updateSelection();
-  if (!following_run) updateHistogramReference();
-  if (r.done) retriedSampler = false;
-  if (r.done && !following_run) {
-    comparison.snapshot(worker, r, base, currentView());
-    profiles.available(profileId());
+  updateHistogramReference();
+  if (r.done) {
+    retriedSampler = false;
+    // The outline of the original measurements follows the knob too; the profiles wait for the full run.
+    if (!following_run || comparison.active) comparison.snapshot(worker, r, base, currentView());
+    if (!following_run) profiles.available(profileId());
   }
   if (flight?.id === r.id) flight.shown = true;
   if (overview.joint && r.done && r.stars && r.ms > 0) systemRate = r.stars / r.ms;
-  // The picture of this run is on screen: the value the knob has reached since is next.
-  if (pendingRun?.live) launch();
+  // The picture of this run is on screen: the value the knob has reached since is next. When the comparison with the
+  // original measurements still needs this run's worker for its bins, the next value waits for them, briefly.
+  const next = () => {
+    if (pendingRun?.live && flight?.id === r.id) launch();
+  };
+  if (r.done && comparison.active && comparison.pending) {
+    comparison.onPainted = next;
+    setTimeout(next, 150);
+  } else next();
   if (r.done && state.chartTimedId !== r.id)
     requestAnimationFrame(() => {
       if (r.id === state.id && !pendingRun && state.chartTimedId !== r.id) {
@@ -907,29 +997,36 @@ function updateHistogramReference() {
   const enabled = overview.markers.prior || overview.markers.likelihood;
   const note = $('hist-comparison-note');
   note.hidden = !enabled;
+  // The prior is sampled for the full run only: a run that follows a knob shows the one sampled before.
   const ready =
-    state.finalSnapshot && state.displayedRun === state.id && !pendingRun && overview.base?.hosts > 0;
+    state.finalSnapshot &&
+    state.displayedRun === state.id &&
+    !pendingRun &&
+    !(flight?.id === state.id && flight.live) &&
+    overview.base?.hosts > 0;
   const current = ready && priorJob?.id === state.id ? priorJob : null;
-  overview.setPrior(enabled && ready ? stellarInputs : null, enabled ? current?.histograms : null);
+  // Until the prior of this run is there, the curves of the one before stay, on the axes of the posterior now shown.
+  const kept = enabled && !current?.histograms && !current?.error ? keptPrior() : null;
+  overview.setPrior(
+    enabled && (ready || kept) ? stellarInputs : null,
+    enabled ? (current?.histograms ?? kept) : null,
+  );
   $('host-comparison-note').hidden = !enabled;
   if (!enabled) {
     if (priorJob?.error) activity.set('prior', null);
     return;
   }
   if (!ready) {
-    note.textContent = 'The comparison needs posterior draws to set the histogram axes.';
+    if (!kept) note.textContent = 'The comparison needs posterior draws to set the histogram axes.';
     return;
   }
   if (!current) {
-    priorJob = { id: state.id };
+    const limits = Object.fromEntries(Object.entries(overview.base.members).map(([k, s]) => [k, s.limits]));
+    priorJob = { id: state.id, limits };
     activity.set('prior', { state: 'busy', label: 'Sampling prior' });
-    worker.postMessage({
-      type: 'histogram-prior',
-      id: state.id,
-      member: overview.focus,
-      limits: Object.fromEntries(Object.entries(overview.base.members).map(([k, s]) => [k, s.limits])),
-    });
+    worker.postMessage({ type: 'histogram-prior', id: state.id, member: overview.focus, limits });
   }
+  if (kept) return; // the note of the curves on screen stays until their successors arrive
   note.textContent = current?.error
     ? 'Prior unavailable. ' + current.error
     : !current?.histograms
@@ -990,6 +1087,12 @@ function askSelection() {
     view: currentView(),
   });
 }
+// What the plots display beyond the histograms. A brush that moves works out nothing else.
+function shownStatistics() {
+  let moments = false;
+  for (const chart of overview.plots()) moments ||= chart.showCorrelation && !chart.compact;
+  return { quantiles: overview.markers.median || overview.markers.interval, moments };
+}
 function updateSelection(dragging = false) {
   if (state.data?.n && (pendingRun || state.displayedRun !== state.id)) return;
   const active = state.filters.length || state.brush;
@@ -999,9 +1102,14 @@ function updateSelection(dragging = false) {
     renderSelection(state.baseSummary);
     return;
   }
-  if (state.lookup && state.resolved?.revision !== state.revision) {
+  // The summary of a brush that moved is completed once it rests.
+  if (
+    state.lookup &&
+    (state.resolved?.revision !== state.revision || (state.resolved.selection?.partial && !dragging))
+  ) {
+    const shown = dragging ? shownStatistics() : null;
     const subset = state.lookup.selection(state.filters, state.brush);
-    const selected = summarizeIndexed(state.lookup, subset, state.baseSummary);
+    const selected = summarizeIndexed(state.lookup, subset, state.baseSummary, shown);
     state.resolved = {
       revision: state.revision,
       selection: selected,
@@ -1012,8 +1120,9 @@ function updateSelection(dragging = false) {
         state.lookup.drawIds,
         state.lookup.weights,
         subset.mask,
+        selectedRows(subset),
       );
-      showSingleSelection(selected, weights);
+      showSingleSelection(selected, weights, !shown || shown.moments);
     }
   }
   if (state.resolved?.revision === state.revision) {
@@ -1023,7 +1132,7 @@ function updateSelection(dragging = false) {
   askSelection();
   renderSelection(null, dragging);
 }
-function renderSelection(exact, dragging = false) {
+function renderSelection(exact, dragging = false, now = dragging) {
   const d = state.data;
   const active = !!state.filters.length || !!state.brush;
   const cloudSelection = d?.n
@@ -1058,7 +1167,7 @@ function renderSelection(exact, dragging = false) {
             (state.filters.length === 1 ? '' : 's')
           : 'Full posterior',
   );
-  if (dragging) plot.flush();
+  if (now) plot.flush();
   actions();
 }
 function actions() {
@@ -1282,6 +1391,15 @@ function events() {
     state.budget = $('budget').value;
     changed(true);
   };
+  $('gpu-switch').onchange = () => {
+    graphics.wanted = $('gpu-switch').checked;
+    graphics.failure = '';
+    try {
+      localStorage.setItem(GPU_KEY, graphics.wanted ? 'on' : 'off');
+    } catch {}
+    showGraphics();
+    changed(true);
+  };
   $('locate-planet').onclick = () => {
     overview.showMatrix(overview.focus);
     plot.flush();
@@ -1316,9 +1434,11 @@ function startSampler() {
   clearTimeout(displayFrame);
   next.onmessage = ({ data }) => {
     if (next !== worker) return;
+    if (data.type === 'gpu-status') return graphicsStatus(data);
     if (data.type === 'snapshot' && data.id === state.id) clearTimeout(displayFrame);
     showResult(data);
   };
+  next.postMessage({ type: 'gpu-probe' });
   next.onerror = (e) => {
     if (next === worker)
       showResult({
@@ -1362,6 +1482,7 @@ async function start() {
   $('budget').disabled = false;
 }
 setupMethod();
+followPage();
 start().catch((e) => {
   engineStatus('Sampler unavailable');
   activity.sampling('Unavailable', 'error', null, e.message);

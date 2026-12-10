@@ -8,6 +8,7 @@ import { PlanetPortrait } from './planet-portrait.mjs';
 const $ = (id) => document.getElementById(id);
 const hasSelection = (view) => !!(view?.filters.length || view?.brush);
 const count = (n) => n.toLocaleString('en-US');
+const REST_MS = 150; // a brush held still for this long gets the profiles of its selection
 
 export class InteriorProfiles {
   constructor(request, onPlanetPicked, onActivity) {
@@ -68,8 +69,8 @@ export class InteriorProfiles {
     this.progress = {};
     this.errors = {};
     this.portrait.update(this);
-    cancelAnimationFrame(this.viewFrame);
-    this.viewFrame = 0;
+    clearTimeout(this.viewTimer);
+    this.viewTimer = 0;
     this.post('reset', { view: null });
     if (!keep) this.chart.resetViewport();
     this.chart.pickFeedback = null;
@@ -123,25 +124,43 @@ export class InteriorProfiles {
     this.post('ready');
     this.schedule();
   }
+  // A brush that moves tells the profile worker nothing, and the figure is not redrawn: both would take from the frames of
+  // the brush. The worker gets the view once the brush has rested for REST_MS, still held, and at release. The profiles
+  // drawn for the selection before stay until those of the new one arrive.
   select(view, dragging) {
     if (this.id == null) return;
-    if (view.revision !== this.view?.revision) {
-      this.selected = null;
+    const moved = view.revision !== this.view?.revision,
+      released = this.dragging && !dragging,
+      active = hasSelection(view);
+    // Nothing the figure shows changes while the brush moves on.
+    const steady =
+      moved &&
+      dragging &&
+      this.dragging &&
+      active &&
+      hasSelection(this.view) &&
+      !this.pendingPick &&
+      !this.chart.pickFeedback &&
+      !this.progress.selected &&
+      !this.errors.selected &&
+      this.selected?.revision !== this.view.revision;
+    if (moved) {
       this.pendingPick = null;
       this.chart.pickFeedback = null;
       delete this.progress.selected;
       delete this.errors.selected;
     }
+    if (!active || (moved && !dragging && !released)) this.selected = null;
     this.view = view;
     this.dragging = dragging;
-    cancelAnimationFrame(this.viewFrame);
+    clearTimeout(this.viewTimer);
     const sync = () => {
-      this.viewFrame = 0;
+      this.viewTimer = 0;
       this.post('view', { view: this.view, dragging: this.dragging });
     };
-    if (dragging) this.viewFrame = requestAnimationFrame(sync);
+    if (dragging) this.viewTimer = setTimeout(sync, REST_MS);
     else sync();
-    this.schedule();
+    if (!steady) this.schedule();
   }
   inspect(id, drawId) {
     if (drawId != null && id !== this.id) return;
@@ -262,6 +281,8 @@ export class InteriorProfiles {
     } else if (m.type === 'failure') {
       this.errors[m.scope] = m.error;
       delete this.progress[m.scope];
+      // Profiles kept from the selection before have no successor.
+      if (m.scope === 'selected' && this.selected?.revision !== this.view.revision) this.selected = null;
       this.dropStale();
     } else if (m.type === 'planet') {
       if (m.key !== key || m.drawId !== this.drawId) return;
@@ -303,6 +324,8 @@ export class InteriorProfiles {
       planet = this.planet?.key === key ? this.planet : null;
     const current = active ? sub : full,
       scope = active ? 'selected' : 'base';
+    // The brush is moving: what is drawn for the selection, if anything, belongs to where the brush rested last.
+    const awaited = active && this.dragging && sub?.revision !== this.view.revision;
     const progress = this.progress[scope] ?? (!full ? this.progress.base : null),
       error = this.errors[scope] || this.errors.base;
     const title = field === 'r' && mode.inverse ? 'Enclosed mass at radius' : quantities[field].name;
@@ -331,6 +354,7 @@ export class InteriorProfiles {
     let note;
     if (error) note = error;
     else if (!this.ready) note = this.message || 'Waiting for posterior draws…';
+    else if (awaited) note = 'The profiles of the selection follow when the brush rests.';
     else if (progress) {
       const work = profileStep(progress);
       note = work.label + ' · ' + work.detail;

@@ -20,6 +20,7 @@ import { sampleProfileRows, sampleProfileShards } from './profile-draws.mjs';
 import { indexedSummary, summarizeIndexed, exactSummary, pooledCloud } from './parallel-summary.mjs';
 import { priorHistograms } from './prior.mjs';
 import { pooledBins, systemBins } from './comparison-bins.mjs';
+import { openGpuSampler, softwareAdapter } from './gpu-sampler.mjs';
 
 const assets = Promise.all([
   loadAsset('./data/model.json'),
@@ -31,6 +32,58 @@ const assets = Promise.all([
   module: await WebAssembly.compile(bytes),
 }));
 const seedEngine = assets.then((a) => openEngine(a.manifest, a.weights, a.module));
+// The sampler on the graphics card (gpu-sampler.mjs) is opened by the first run that asks for it. A run falls back to
+// the workers when the card is not there, when its shader does not compile or when the device is lost; the page is
+// told why (``failed``) and switches the mode off.
+let card = null,
+  broken = null; // why the sampler cannot run on this card at all
+const cardStatus = (available, detail, failed = false) =>
+  self.postMessage({
+    type: 'gpu-status',
+    available,
+    failed,
+    ...(available ? { name: detail } : { reason: detail }),
+  });
+const openCard = () => (card = assets.then((a) => openGpuSampler(a.manifest, a.weights)));
+async function cardFor(job) {
+  if (!job.gpu) return null;
+  if (broken) {
+    cardStatus(false, broken, true);
+    return null;
+  }
+  let sampler = await (card ?? openCard());
+  // A device lost since the last run (the computer slept, the driver restarted) is opened again once.
+  if (sampler.lost) sampler = await openCard();
+  if (sampler.unavailable || sampler.lost) {
+    card = null;
+    if (sampler.unavailable) broken = sampler.unavailable;
+    cardStatus(false, sampler.unavailable || sampler.lost, true);
+    return null;
+  }
+  return sampler;
+}
+function cardFailed(sampler, error) {
+  card = null;
+  try {
+    sampler.close();
+  } catch {}
+  cardStatus(false, error.message || String(error), true);
+  probeCard();
+}
+async function probeCard() {
+  if (broken) return cardStatus(false, broken);
+  const gpu = self.navigator?.gpu;
+  if (!gpu) return cardStatus(false, 'This browser offers no WebGPU.');
+  try {
+    const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) return cardStatus(false, 'WebGPU found no graphics adapter.');
+    if (softwareAdapter(adapter)) return cardStatus(false, 'WebGPU offers only a software adapter here.');
+    const info = adapter.info ?? {};
+    cardStatus(true, [info.vendor, info.architecture || info.device].filter(Boolean).join(' · ') || 'graphics card');
+  } catch (error) {
+    cardStatus(false, error.message || 'WebGPU is not available.');
+  }
+}
 const remotes = [];
 let threadLimit = Math.min(16, Math.max(1, (navigator.hardwareConcurrency || 4) - 1));
 let inline,
@@ -61,7 +114,7 @@ async function connect() {
     fail(new LaneUnavailable(e.message || 'Sampling worker failed'));
   };
   w.onmessageerror = () => fail(new LaneUnavailable('Could not read the sampling worker response'));
-  const call = (op, args) =>
+  const call = (op, args, transfer = []) =>
     new Promise((resolve, reject) => {
       if (failed) {
         reject(failed);
@@ -70,7 +123,7 @@ async function connect() {
       const id = ++seq;
       pending.set(id, { resolve, reject });
       try {
-        w.postMessage({ seq: id, op, args });
+        w.postMessage({ seq: id, op, args }, transfer);
       } catch (error) {
         pending.delete(id);
         reject(error);
@@ -140,6 +193,7 @@ function sendResult(stats, snapshot) {
       type: 'snapshot',
       draws: SINGLE_DRAWS,
       lookup: null,
+      card: null,
       ...snapshot,
       ess: effectiveSize(stats[0], stats[1]),
       stellarEss: effectiveSize(stats[0], stats[2]),
@@ -150,15 +204,20 @@ function sendResult(stats, snapshot) {
   );
 }
 const fieldRequests = new Map();
-async function run({ id, obs, budget, profiles = false, solarInJupiter }) {
+async function run(job) {
+  const { id, obs, budget, profiles = false } = job;
+  let { solarInJupiter } = job;
   // Earlier standalone callers supplied only the measurements. They use the same stellar units.
   solarInJupiter ??= (await loadAsset('./data/cases.json')).constants.MSUN_MJUP;
   const fixed = budget === 'atlas';
   const { target, cap, minStars } = singleBudgets[budget] ?? singleBudgets.explore;
   const pool = lanesFor(budget);
   const engine = await seedEngine;
+  let sampler = await cardFor(job);
   current(id);
   const tic = performance.now();
+  // Draws kept by the card are replayed although the engine may find one just outside a bound.
+  engine.lenient(!!sampler);
   engine.calibrate(obs);
   const proposal = engine.proposal(),
     head = engine.sample(0, 128),
@@ -212,20 +271,85 @@ async function run({ id, obs, budget, profiles = false, solarInJupiter }) {
     current(id);
     return values;
   };
-  await Promise.all(
-    lanes.map((lane, i) =>
-      lane('begin', {
-        obs,
-        proposal,
-        solarInJupiter,
-        head: i === 0 ? head.rows : null,
-        headIds: i === 0 ? head.ids : null,
-      }),
-    ),
-  );
-  current(id);
+  const begin = (lenient) =>
+    Promise.all(
+      lanes.map((lane, i) =>
+        lane('begin', {
+          obs,
+          proposal,
+          solarInJupiter,
+          lenient,
+          head: i === 0 ? head.rows : null,
+          headIds: i === 0 ? head.ids : null,
+        }),
+      ),
+    );
   let done = false,
     ess = effectiveSize(stats[0], stats[1]);
+  // The stars after the first 128 on the graphics card: every star up to the checkpoint that ends the run.
+  const pieces = [];
+  if (sampler) {
+    const before = { stats: stats.slice(), stars, retained };
+    try {
+      while (!done) {
+        const predicted = Math.max(minStars, (stars * target) / Math.max(ess, 1));
+        const boundary = 128 + 384 * Math.max(1, Math.ceil((predicted - 128) / 384));
+        // One checkpoint beyond the prediction: the card answers no sooner for fewer stars.
+        const end = fixed ? cap : Math.min(cap, Math.max(stars + 384, boundary) + 384);
+        const piece = await sampler.singleBlock(engine, obs, proposal, stars, end - stars, {
+          alive: () => id === newest,
+        });
+        current(id);
+        const offsets = new Uint32Array(piece.stars + 1);
+        let used = 0;
+        while (used < piece.stars && !done) {
+          const o = 5 * used,
+            sum = piece.sums[o];
+          stats[0] += sum;
+          stats[1] += piece.sums[o + 1];
+          stats[2] += sum * sum;
+          stats[3] += piece.sums[o + 2];
+          stats[4] += piece.sums[o + 3];
+          offsets[used + 1] = offsets[used] + piece.sums[o + 4];
+          used++;
+          stars++;
+          if (stars === cap) done = true;
+          else if (!fixed && (stars - 128) % 384 === 0 && stars >= minStars) {
+            ess = effectiveSize(stats[0], stats[1]);
+            done = ess >= target;
+          }
+        }
+        ess = effectiveSize(stats[0], stats[1]);
+        retained += offsets[used];
+        pieces.push({ first: piece.first, stars: used, offsets, rows: piece.rows, ids: piece.ids });
+        self.postMessage({
+          type: 'sampling-progress',
+          id,
+          stars,
+          ess,
+          workers: 0,
+          card: sampler.name,
+          retained,
+          ms: performance.now() - tic,
+          summarizing: done,
+          progress: Math.min(1, fixed ? stars / cap : ess / target),
+        });
+      }
+    } catch (error) {
+      if (error === superseded) throw error;
+      // The card failed: the workers draw the same stars.
+      cardFailed(sampler, error);
+      sampler = null;
+      engine.lenient(false);
+      pieces.length = 0;
+      stats.set(before.stats);
+      ({ stars, retained } = before);
+      done = false;
+      ess = effectiveSize(stats[0], stats[1]);
+    }
+  }
+  if (!sampler || retained > 75000) await begin(!!sampler);
+  current(id);
   while (!done) {
     // Dispatch contiguous, deterministic star ranges. Adaptive batches can speculate ahead,
     // but only the first qualifying serial checkpoint is retained.
@@ -279,10 +403,27 @@ async function run({ id, obs, budget, profiles = false, solarInJupiter }) {
     drawSquares,
     base,
     cloud;
+  // What the card drew, as blocks of rows by ranges of stars.
+  const cardBlocks = (parts) =>
+    pieces.flatMap(({ first, stars: count, offsets, rows, ids }) =>
+      Array.from({ length: Math.min(parts, count) }, (_, k) => {
+        const a = Math.floor((count * k) / Math.min(parts, count)),
+          b = Math.floor((count * (k + 1)) / Math.min(parts, count));
+        return {
+          first: first + a,
+          rows: rows.slice(8 * offsets[a], 8 * offsets[b]),
+          ids: ids.slice(offsets[a], offsets[b]),
+        };
+      }),
+    );
   if (retained <= 75000) {
     // Precompute compact indexes for small runs so finishing a brush fits in a single frame.
     // Dense runs leave all retained rows and their indexes in the sampling workers.
-    const blocks = (await call('takeBlocks', { stars })).flat().sort((a, b) => a.first - b.first);
+    const blocks = sampler
+      ? [{ first: 0, rows: head.rows, ids: head.ids }, ...cardBlocks(1)]
+      : (await call('takeBlocks', { stars })).flat().sort((a, b) => a.first - b.first);
+    // The workers drew nothing for this run: what they still hold of the run before is let go.
+    if (sampler) for (const lane of lanes) lane('release', {}).catch(() => {});
     const raw = new Float32Array(retained * 8);
     ids = new Uint32Array(retained);
     let at = 0;
@@ -301,6 +442,21 @@ async function run({ id, obs, budget, profiles = false, solarInJupiter }) {
     cloud = localCloud(raw, local);
     cloudIds = Uint32Array.from(local.cloud, (i) => ids[i]);
   } else {
+    if (sampler) {
+      // The workers keep the card's rows as if they had drawn them: each takes a range of stars.
+      const blocks = cardBlocks(lanes.length);
+      await Promise.all(
+        lanes.map((lane, l) => {
+          const mine = blocks.filter((_, k) => k % lanes.length === l);
+          return lane(
+            'adopt',
+            { blocks: mine },
+            mine.flatMap((b) => [b.rows.buffer, b.ids.buffer]),
+          );
+        }),
+      );
+      current(id);
+    }
     if (profiles)
       profileSample = (filters, brush, stage) =>
         sampleProfileShards(lanes, filters, brush, stage.budget, () => current(id), stage);
@@ -356,7 +512,8 @@ async function run({ id, obs, budget, profiles = false, solarInJupiter }) {
   publish(
     {
       ms,
-      workers: lanes.length,
+      workers: sampler ? 0 : lanes.length,
+      card: sampler?.name ?? null,
       done: true,
       revision: requested.revision,
       cloud,
@@ -391,6 +548,8 @@ function publishSystem(task) {
     draws: systemProposals,
     ms: task.ms,
     workers: task.workers,
+    card: task.card ?? null,
+    phases: task.phases,
     ess: d.stellarEss,
     stellarEss: d.stellarEss,
     hostEss: d.stellarEss,
@@ -414,19 +573,44 @@ function publishSystem(task) {
 
 async function runSystem(job) {
   const { id, budget } = job;
-  const engine = await seedEngine,
-    lanes = await lanesFor(budget);
+  const engine = await seedEngine;
+  let sampler = await cardFor(job);
+  const lanes = sampler ? [] : await lanesFor(budget);
   current(id);
   const tic = performance.now(),
-    members = prepareSystem(engine, job.members);
+    members = prepareSystem(engine, job.members),
+    phases = { calibration: performance.now() - tic };
+  engine.lenient(!!sampler);
   for (const lane of previousLanes) if (!lanes.includes(lane)) lane('release', {}).catch(() => {});
   previousLanes = lanes;
-  await Promise.all(lanes.map((lane) => lane('beginSystem', { members })));
   // A run that follows a moving knob asks for fewer shared stars than its budget (``job.stars``).
   const stars = job.stars ?? systemBudgets[budget],
     chunk = 128,
     blocks = [];
-  for (let first = 0; first < stars; first += chunk * lanes.length) {
+  if (sampler) {
+    // Every star of every planet on the graphics card, in one block.
+    let block;
+    try {
+      block = await sampler.systemBlock(engine, members, 0, stars, { alive: () => id === newest });
+    } catch (error) {
+      cardFailed(sampler, error);
+      current(id);
+      return runSystem({ ...job, gpu: false });
+    }
+    current(id);
+    blocks.push(block);
+    self.postMessage({
+      type: 'sampling-progress',
+      id,
+      stars,
+      workers: 0,
+      card: sampler.name,
+      ms: performance.now() - tic,
+      summarizing: true,
+      progress: 1,
+    });
+  } else await Promise.all(lanes.map((lane) => lane('beginSystem', { members })));
+  for (let first = 0; !sampler && first < stars; first += chunk * lanes.length) {
     current(id);
     const group = await Promise.all(
       lanes.flatMap((lane, l) => {
@@ -451,12 +635,16 @@ async function runSystem(job) {
     if (lanes.length === 1) await new Promise((r) => setTimeout(r, 0));
   }
   current(id);
+  phases.sampling = performance.now() - tic - phases.calibration;
   const system = new SystemEnsemble(blocks, members, job.solarInJupiter);
+  phases.summary = performance.now() - tic - phases.calibration - phases.sampling;
   ready = {
+    phases,
     id,
     stars,
     system,
     workers: lanes.length,
+    card: sampler?.name ?? null,
     ms: performance.now() - tic,
     revision: view.revision,
     profileSample: (filters, brush, stage) =>
@@ -575,6 +763,9 @@ async function pump() {
   }
 }
 self.onmessage = async ({ data }) => {
+  if (data.type === 'gpu-probe') return probeCard();
+  // For the checks: the device is lost as when the computer sleeps or the driver restarts.
+  if (data.type === 'gpu-lose') return void (await card)?.close?.();
   if (data.type === 'comparison-bins') {
     if (data.id !== newest || !ready) return;
     const task = ready,
