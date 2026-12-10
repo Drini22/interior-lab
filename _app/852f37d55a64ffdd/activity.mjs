@@ -94,6 +94,11 @@ export class CpuActivity {
     );
     this.schedule();
   }
+  // Graphics-card mode is on: sampling is reported as the card's.
+  mode(card) {
+    this.card = card;
+    this.schedule();
+  }
   clearMetrics() {
     for (const id of [
       'stars',
@@ -119,8 +124,14 @@ export class CpuActivity {
         ['retained-count', packet.base?.count ?? packet.retained],
         ['lane-count', packet.workers],
       ])
-        if (Number.isFinite(value)) write($(id), count(value));
+        if (id === 'lane-count' && packet.card) continue;
+        else if (Number.isFinite(value)) write($(id), count(value));
         else if (packet.type === 'sampling-progress') write($(id), '—');
+      // A run on the graphics card names the card where a run on the processor counts its workers.
+      if (packet.card !== undefined) {
+        write($('lane-label'), packet.card ? 'Sampled on' : 'Sampling workers');
+        if (packet.card) write($('lane-count'), packet.card);
+      }
       if (Number.isFinite(packet.ms)) write($('latency'), count(packet.ms) + ' ms');
       if (!packet.summarizing && this.goal) {
         const done = this.fixed ? packet.stars : packet.ess;
@@ -137,7 +148,7 @@ export class CpuActivity {
       }
       if (packet.summarizing) detail = count(packet.stars) + ' host stars sampled';
     }
-    const job = { state, label, detail, fraction };
+    const job = { state, label, detail, fraction, card: packet?.card ? true : packet?.card === null ? false : this.jobs.get('sampling')?.card };
     meter($('sampling-progress'), job);
     write($('sampling-work'), detail);
     $('sampling-work').hidden = !detail;
@@ -210,7 +221,9 @@ export class CpuActivity {
     const lead = this.jobs.get(key);
     const subject = ['base', 'selected', 'inspected'].includes(key) ? this.member : this.system;
     $('cpu-activity').dataset.state = lead?.state ?? 'ready';
-    write($('cpu-task'), lead ? (active.length ? 'CPU · ' : '') + lead.label : 'CPU idle');
+    // The sampling of a run in graphics-card mode is the card's work; the profiles stay with the processor.
+    const unit = key === 'sampling' && (lead?.card ?? this.card) ? 'GPU' : 'CPU';
+    write($('cpu-task'), lead ? (active.length ? unit + ' · ' : '') + lead.label : (this.card ? 'GPU' : 'CPU') + ' idle');
     const scope = key === 'selected' ? 'selection' : '';
     const extra = active.length > 1 ? '+' + (active.length - 1) + ' more' : '';
     const detail =

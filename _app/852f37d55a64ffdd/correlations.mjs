@@ -2,15 +2,17 @@
 // Storing one triangle gives both directions of each regression from the same draws.
 const index = (row, col) => (row * (row + 1)) / 2 + col;
 
-export function pairMoments(columns, weights, mask = null) {
+// ``rows``: the rows of the mask in ascending order, visited instead of testing the mask on every row.
+export function pairMoments(columns, weights, mask = null, rows = null) {
   const n = columns.length,
     mean = new Float64Array(n),
     delta = new Float64Array(n);
   const cross = new Float64Array((n * (n + 1)) / 2);
   let weight = 0;
-  for (let i = 0; i < weights.length; i++) {
-    const w = weights[i];
-    if (!(w > 0) || (mask && !mask[i])) continue;
+  for (let k = 0, count = rows ? rows.length : weights.length; k < count; k++) {
+    const i = rows ? rows[k] : k,
+      w = weights[i];
+    if (!(w > 0) || (!rows && mask && !mask[i])) continue;
     const next = weight + w,
       fraction = w / next,
       scale = w * (weight / next);

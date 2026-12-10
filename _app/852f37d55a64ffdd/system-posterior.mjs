@@ -35,18 +35,23 @@ function conditionalUniform(key, star, slot, seed) {
     2 ** 52
   );
 }
-export function prepareSystem(engine, members) {
+// The planets of a system in the order of their keys, once their measurements are known to belong together.
+export function orderedMembers(members) {
   if (!members.length || new Set(members.map((p) => planetKey(p.key))).size !== members.length)
     throw Error('Expected distinct planet identifiers.');
   const first = members[0].obs;
-  return [...members]
-    .sort((a, b) => (a.key < b.key ? -1 : 1))
-    .map((p) => {
-      if (p.obs.length !== 30 || !p.obs.subarray(0, 24).every((v, i) => v === first[i]))
-        throw Error('All planets must use the same stellar measurements.');
-      engine.calibrate(p.obs);
-      return { ...p, stream: planetKey(p.key), proposal: engine.proposal() };
-    });
+  for (const p of members)
+    if (p.obs.length !== 30 || !p.obs.subarray(0, 24).every((v, i) => v === first[i]))
+      throw Error('All planets must use the same stellar measurements.');
+  return [...members].sort((a, b) => (a.key < b.key ? -1 : 1));
+}
+// ``proposals``: the proposal of each planet of ``orderedMembers``, when it was fitted elsewhere (the scouts shared by
+// the sampling workers); otherwise the engine fits each one here.
+export function prepareSystem(engine, members, proposals = null) {
+  return orderedMembers(members).map((p, i) => {
+    if (!proposals) engine.calibrate(p.obs);
+    return { ...p, stream: planetKey(p.key), proposal: proposals ? proposals[i] : engine.proposal() };
+  });
 }
 
 // The sampler returns every positive pre-retention likelihood/proposal weight. Invalid
@@ -121,11 +126,14 @@ export function hostDistribution(values, order, weights, total, limits) {
   return { limits, hist, quantiles: q, weight: total, mean: total ? meanSum / total : NaN };
 }
 
-export function summarizeHost(columns, order, weights, total, base) {
+// ``moments``: false leaves the correlation moments out (a brush that moves while no plot displays them).
+export function summarizeHost(columns, order, weights, total, base, moments = true) {
+  let hosts = 0;
+  for (let i = 0; i < weights.length; i++) if (weights[i] > 0) hosts++;
   return {
     host: columns.map((col, j) => hostDistribution(col, order[j], weights, total, base?.host[j].limits)),
-    hosts: weights.reduce((count, w) => count + Number(w > 0), 0),
-    hostMoments: pairMoments(columns, weights),
+    hosts,
+    hostMoments: moments ? pairMoments(columns, weights) : null,
   };
 }
 

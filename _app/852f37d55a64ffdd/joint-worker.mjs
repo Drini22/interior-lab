@@ -7,6 +7,10 @@ import {
   summarizeFields,
   axesKey,
   jointKey,
+  profileLanes,
+  onProfileCard,
+  closeProfileCard,
+  CARD_BATCH,
 } from './joint-fields.mjs';
 import { containsPosition, HOST } from './posterior.mjs';
 import { layerRecord, massDepth } from './profile-coordinates.mjs';
@@ -14,14 +18,17 @@ import { layerRecord, massDepth } from './profile-coordinates.mjs';
 const firstBudget = 512,
   autoBudget = 2048,
   maxBudget = 4096,
-  batchSize = 16;
+  // planets asked for at once: four for each engine of the pool, so that every engine has work
+  batchSize = Math.max(16, 4 * profileLanes());
 const stale = Symbol('superseded');
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
 let run = null,
   ready = false,
   view = null,
   dragging = false,
-  mode = null;
+  mode = null,
+  card = false; // graphics-card mode: the corrections of the profile model run on the card
+onProfileCard((status) => self.postMessage({ type: 'card', ...status }));
 let cache = new Map(),
   sequence = 0,
   scopes = {},
@@ -230,17 +237,18 @@ async function process(c) {
       target: sample.exact ? sample.count : sample.budget,
     };
     if (indices.length) report(c);
-    for (let at = 0; at < indices.length; at += batchSize) {
+    const size = card ? CARD_BATCH : batchSize;
+    for (let at = 0; at < indices.length; at += size) {
       if (!wanted(c)) throw stale;
-      const batch = indices.slice(at, at + batchSize).filter((i) => !cache.has(sample.ids[i]));
+      const batch = indices.slice(at, at + size).filter((i) => !cache.has(sample.ids[i]));
       if (batch.length) {
         const raw = batch.map((i) => sample.inputs.subarray(9 * i, 9 * i + 9));
-        const out = await fetchFields(raw, controller.signal);
+        const out = await fetchFields(raw, controller.signal, card);
         if (!alive(c)) throw stale;
         batch.forEach((i, j) => cache.set(sample.ids[i], out[j]));
         offerExample(c, sample, batch);
       }
-      c.work.done = Math.min(at + batchSize, indices.length);
+      c.work.done = Math.min(at + size, indices.length);
       report(c);
     }
     if (!alive(c)) throw stale;
@@ -392,6 +400,8 @@ self.onmessage = ({ data: m }) => {
     cache = new Map();
     scopes = {};
     mode = m.mode ?? null;
+    if (card && !m.card) closeProfileCard();
+    card = !!m.card;
     dragging = false;
     return;
   }

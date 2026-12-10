@@ -676,24 +676,13 @@ font-size: clamp(1.6rem, 2.65vw, 2.7rem);
 @media (min-width: 721px) {
   .inputs {
     --inset: 16px;
-    --sidebar-room: calc(100dvh - var(--header-height) - 2 * var(--inset));
-    /* Pinned under the header. The two cards are never taller than the room below it, so their last control stays in
-       reach; on a window taller than the cards they sit at the top instead of at the bottom edge. */
+    /* The two cards keep their full height: nothing scrolls inside a card. Pinned under the header while they fit in
+       the window below it. When they are taller than the window, side-column.mjs sets the pinned edge and a top
+       margin so that they follow the page in both directions. */
     align-self: start;
     position: sticky;
     top: calc(var(--header-height) + var(--inset));
-    display: flex;
-    flex-direction: column;
-    max-block-size: var(--sidebar-room);
-  }
-  .inputs > .card {
-    min-block-size: 0;
-    overflow-y: auto;
-  }
-  /* Keep observation controls within reach even when Draw details is expanded. */
-  .inputs > .inspector {
-    flex: none;
-    max-block-size: calc(var(--sidebar-room) - min(12rem, var(--sidebar-room) / 3) - var(--card-gap));
+    overflow-anchor: none;
   }
 }
 .card {

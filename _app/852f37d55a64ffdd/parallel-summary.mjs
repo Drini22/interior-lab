@@ -1,4 +1,11 @@
-import { DISPLAY_DRAWS, HISTOGRAM_BINS, paddedDomain, variables } from './posterior.mjs';
+import {
+  DISPLAY_DRAWS,
+  HISTOGRAM_BINS,
+  Posterior,
+  paddedDomain,
+  selectedRows,
+  variables,
+} from './posterior.mjs';
 import { pairMoments, poolMoments } from './correlations.mjs';
 // A float32 coordinate has a finite ordered set of values. Each CDF question is answered
 // independently in every shard. The smallest value whose summed weight reaches p is the
@@ -166,11 +173,64 @@ export function indexedSummary(d, filters, brush, base = null) {
   return summarizeIndexed(d, d.selection(filters, brush), base);
 }
 
-export function summarizeIndexed(d, s, base) {
+// The summary of all draws of a small run costs more than drawing them, and most of it is one quantity at a time: its
+// sorted order, its percentiles and limits, its histogram. ``columnSummary`` is that part for one quantity;
+// ``sharedSummary`` gives one quantity to each open worker and computes the correlation moments meanwhile. The same
+// functions on the same numbers: the result, and the sorted orders left in ``d``, are those of ``indexedSummary``.
+const BASE_LEVELS = [0.0025, 0.16, 0.5, 0.84, 0.9975];
+export const SHARED_ROWS = 8192; // below, the messages cost more than the sorting
+export function columnSummary({ v, column, weights, groups, total }) {
+  const d = Object.assign(Object.create(Posterior.prototype), {
+    n: column.length,
+    weights,
+    groups,
+    total,
+    columns: [],
+    order: [],
+  });
+  d.columns[v] = column;
+  const q = d.quantiles(v, BASE_LEVELS, null, total),
+    limits = paddedDomain(v, q[0], q.at(-1));
+  return {
+    order: d.order[v],
+    quantiles: q.slice(1, 4),
+    limits,
+    hist: d.histogram(v, HISTOGRAM_BINS, null, limits),
+  };
+}
+export async function sharedSummary(d, lanes) {
+  if (lanes.length < 2 || d.n < SHARED_ROWS || !d.total) return indexedSummary(d, [], null);
+  const { weights, groups, total } = d;
+  const parts = variables.map((_, v) =>
+    lanes[v % lanes.length]('column', { v, column: d.columns[v], weights, groups, total }),
+  );
+  const moments = pairMoments(d.columns, weights),
+    columns = await Promise.all(parts);
+  columns.forEach((part, v) => (d.order[v] = part.order));
+  d.limits = columns.map((part) => part.limits);
+  return {
+    ...compactSelection(d.selection([], null), total),
+    moments,
+    limits: d.limits,
+    quantiles: columns.map((part) => part.quantiles),
+    hist: columns.map((part) => part.hist),
+  };
+}
+
+// ``shown`` (a selection inside known limits only): the percentiles and the correlation moments are left out
+// unless it asks for them. A brush that moves needs the histograms at every frame, the rest only when a plot
+// displays it; the summary is then marked ``partial`` and is completed when the brush rests.
+export function summarizeIndexed(d, s, base, shown = null) {
   const limits = base?.limits ?? [],
-    quantiles = [];
+    quantiles = [],
+    partial = !!(base && shown && !(shown.quantiles && shown.moments)),
+    rows = selectedRows(s);
   for (let v = 0; v < variables.length; v++) {
     const levels = base ? [0.16, 0.5, 0.84] : [0.0025, 0.16, 0.5, 0.84, 0.9975];
+    if (partial && !shown.quantiles) {
+      quantiles.push(levels.map(() => NaN));
+      continue;
+    }
     const q = d.quantiles(v, levels, s.mask, s.weight);
     quantiles.push(base ? q : q.slice(1, 4));
     if (!base) limits.push(d.n ? paddedDomain(v, q[0], q.at(-1)) : [0, 1]);
@@ -178,9 +238,10 @@ export function summarizeIndexed(d, s, base) {
   d.limits = limits;
   return {
     ...compactSelection(s, d.total),
-    moments: pairMoments(d.columns, d.weights, s.mask),
+    moments: partial && !shown.moments ? null : pairMoments(d.columns, d.weights, s.mask, rows),
     limits,
     quantiles,
-    hist: limits.map((_, v) => d.histogram(v, HISTOGRAM_BINS, s.mask)),
+    hist: limits.map((_, v) => d.histogram(v, HISTOGRAM_BINS, s.mask, limits[v], rows)),
+    ...(partial ? { partial } : null),
   };
 }
