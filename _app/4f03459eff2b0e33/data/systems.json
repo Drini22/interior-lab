@@ -1,8 +1,8 @@
 {
  "systems": [
   {
-   "id": "k2-158",
-   "name": "K2-158",
+   "id": "one",
+   "name": "Onė system",
    "source": "Measurements supplied for the page on 11 December 2026; publication not recorded. [Mg/H], [Si/H], the age and the uncertainty of the effective temperature were given beside the table.",
    "host": {
     "star_mass": 0.879,
@@ -22,8 +22,8 @@
    },
    "members": [
     {
-     "key": "k2-158-b",
-     "name": "K2-158 b",
+     "key": "one-b",
+     "name": "Onė b",
      "mass": 2.39,
      "mass_error": 0.528316,
      "radius": 1.263,
@@ -32,8 +32,8 @@
      "period_error": 0.0007
     },
     {
-     "key": "k2-158-c",
-     "name": "K2-158 c",
+     "key": "one-c",
+     "name": "Onė c",
      "mass": 4.79,
      "mass_error": 0.644808,
      "radius": 2.633,
@@ -42,8 +42,8 @@
      "period_error": 6.6e-05
     },
     {
-     "key": "k2-158-d",
-     "name": "K2-158 d",
+     "key": "one-d",
+     "name": "Onė d",
      "mass": 7.4,
      "mass_error": 1.02429,
      "radius": 2.881,
@@ -51,7 +51,8 @@
      "period": 25.520693,
      "period_error": 3.2e-05
     }
-   ]
+   ],
+   "hostName": "Onė"
   }
  ]
 }
