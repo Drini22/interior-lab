@@ -16,6 +16,7 @@ export class InteriorProfiles {
     this.onActivity = onActivity;
     this.onPlanetPicked = onPlanetPicked;
     this.serial = 0;
+    this.card = false; // graphics-card mode, set by the page before a run starts
     this.canvas = $('radius-profile');
     this.figure = $('radius-figure');
     this.portrait = new PlanetPortrait();
@@ -71,7 +72,7 @@ export class InteriorProfiles {
     this.portrait.update(this);
     clearTimeout(this.viewTimer);
     this.viewTimer = 0;
-    this.post('reset', { view: null });
+    this.post('reset', { view: null, card: this.card });
     if (!keep) this.chart.resetViewport();
     this.chart.pickFeedback = null;
     this.schedule();
@@ -87,7 +88,7 @@ export class InteriorProfiles {
   start(id, view) {
     this.id = id;
     this.view = view;
-    this.post('reset', { view, mode: this.chart.mode });
+    this.post('reset', { view, mode: this.chart.mode, card: this.card });
     this.schedule();
   }
   connect() {
@@ -103,7 +104,10 @@ export class InteriorProfiles {
     }
     this.worker = worker;
     worker.onmessage = (e) => {
-      if (worker === this.worker) this.result(e.data);
+      if (worker !== this.worker) return;
+      // Which graphics card computes the profiles in graphics-card mode, or why none does.
+      if (e.data.type === 'card') this.onCard?.(e.data);
+      else this.result(e.data);
     };
     worker.onerror = (e) => {
       if (worker !== this.worker) return;
@@ -113,9 +117,10 @@ export class InteriorProfiles {
       this.pendingPick = null;
       worker.terminate();
       this.worker = null;
+      this.recover(true);
       this.schedule();
     };
-    this.post('reset', { view: this.view, mode: this.chart.mode });
+    this.post('reset', { view: this.view, mode: this.chart.mode, card: this.card });
   }
   available(id) {
     if (id !== this.id || this.ready) return;
@@ -223,6 +228,16 @@ export class InteriorProfiles {
     );
     this.schedule();
   }
+  // The profile model could not start (no room for its engines, a file that did not arrive, a worker that stopped):
+  // once, a little later, the page tries again by itself, as the Retry button does. A second failure stays on screen.
+  recover(failed) {
+    if (!failed || this.retried) return;
+    this.retried = true;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      if (this.errors.base || this.errors.selected) this.refine();
+    }, 1500);
+  }
   refine() {
     const scope = hasSelection(this.view) ? 'selected' : 'base',
       part = this.errors[scope] ? scope : 'base';
@@ -275,11 +290,14 @@ export class InteriorProfiles {
       }
       if (m.error) this.errors[m.scope] = m.error;
       else delete this.errors[m.scope];
+      // Profiles on screen: the next failure may be tried again.
+      if (!m.error && !m.preview && m.structures?.length) this.retried = false;
     } else if (m.type === 'progress') {
       if (m.phase === 'idle') delete this.progress[m.scope];
       else this.progress[m.scope] = m;
     } else if (m.type === 'failure') {
       this.errors[m.scope] = m.error;
+      this.recover(/could not be loaded/.test(m.error ?? ''));
       delete this.progress[m.scope];
       // Profiles kept from the selection before have no successor.
       if (m.scope === 'selected' && this.selected?.revision !== this.view.revision) this.selected = null;

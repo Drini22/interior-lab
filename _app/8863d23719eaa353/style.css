@@ -2058,14 +2058,50 @@ body:not(.with-original) .original-key { display: none; }
 .posterior-rows { position: relative; min-height: 100px; }
 .planet-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  grid-template-areas: "name correlation toggle" "plots plots plots";
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  grid-template-areas: "name correlation triangle toggle" "plots plots plots plots";
   gap: 8px 14px;
   align-items: center;
   padding: 15px 0 10px;
   border-bottom: 1px solid var(--line);
 }
 .planet-row > .plot-wrap { grid-area: plots; }
+/* The composition triangle of a planet, under its histograms: a row of its own only while it is open. */
+.planet-row > .triangle-wrap { grid-column: 1 / -1; min-width: 0; margin-top: 4px; }
+.triangle-toggle {
+  grid-area: triangle;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 10px;
+}
+.triangle-toggle svg {
+  width: 18px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+}
+.triangle-toggle[aria-expanded='true'] svg { fill: color-mix(in srgb, currentColor 16%, transparent); }
+.triangle-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 16px;
+  margin: 4px 0 2px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.triangle-key span { display: inline-flex; align-items: center; gap: 6px; }
+.triangle-key svg { width: 26px; height: 12px; flex: none; }
+.triangle-key .level { stroke: var(--chart-muted); stroke-width: 1; }
+.triangle-key .band { fill: var(--chart-likelihood); fill-opacity: 0.13; }
+.triangle-key .edge { stroke: var(--chart-likelihood); stroke-width: 1; stroke-dasharray: 4 3; }
+.triangle-key .measured { stroke: var(--chart-likelihood); stroke-width: 1.8; }
+.triangle-key .limit { stroke: var(--chart-muted); stroke-width: 1; stroke-dasharray: 2 3; }
+.triangle-key .outside { fill: var(--chart-hist); }
+.triangle-key .outside-lines { fill: none; stroke: var(--chart-unselected); stroke-width: 1.2; }
 .system-member {
   grid-area: name;
   justify-self: start;
@@ -2093,7 +2129,7 @@ body:not(.with-original) .original-key { display: none; }
 .correlation-cutoff { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: .81rem; }
 .correlation-cutoff input { width: 4.6em; padding: 4px; }
 .correlation-toggle[aria-pressed='true'] { border-color: var(--teal); color: var(--teal); }
-:is(.matrix-toggle, #host-matrix-toggle)[aria-expanded='true'] { border-color: var(--teal); color: var(--teal); }
+:is(.matrix-toggle, .triangle-toggle, #host-matrix-toggle)[aria-expanded='true'] { border-color: var(--teal); color: var(--teal); }
 .radius-figure { margin: 0; }
 .radius-heading h2 {
   margin: 0;
@@ -2128,8 +2164,8 @@ body:not(.with-original) .original-key { display: none; }
 @media (max-width: 600px) {
   .whole-posterior, .radius-figure { padding: 16px; }
   #system-scope { order: 1; flex-basis: 100%; margin-left: 0; }
-  .planet-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name toggle" "plots plots"; }
-  .planet-row:has(.matrix-toggle[aria-expanded='true']) { grid-template-areas: "name toggle" "correlation correlation" "plots plots"; }
+  .planet-row { grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "name triangle toggle" "plots plots plots"; }
+  .planet-row:has(.matrix-toggle[aria-expanded='true']) { grid-template-areas: "name triangle toggle" "correlation correlation correlation" "plots plots plots"; }
 }
 
 /* An edit of the measurements: what is shown of the measurements before stays in place, dimmed, until its successor arrives. */

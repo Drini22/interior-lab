@@ -1,0 +1,57 @@
+{
+ "systems": [
+  {
+   "id": "k2-158",
+   "name": "K2-158",
+   "source": "Measurements supplied for the page on 11 December 2026; publication not recorded. [Mg/H], [Si/H], the age and the uncertainty of the effective temperature were given beside the table.",
+   "host": {
+    "star_mass": 0.879,
+    "star_mass_error": 0.0455,
+    "star_radius": 0.951,
+    "star_radius_error": 0.0185,
+    "teff": 5503.0,
+    "teff_error": 70.0,
+    "age": 10.3,
+    "age_error": 3.9,
+    "feh": 0.07,
+    "feh_error": 0.07,
+    "sih": 0.07,
+    "sih_error": 0.03,
+    "mgh": 0.13,
+    "mgh_error": 0.05
+   },
+   "members": [
+    {
+     "key": "k2-158-b",
+     "name": "K2-158 b",
+     "mass": 2.39,
+     "mass_error": 0.528316,
+     "radius": 1.263,
+     "radius_error": 0.0622679,
+     "period": 5.89769,
+     "period_error": 0.0007
+    },
+    {
+     "key": "k2-158-c",
+     "name": "K2-158 c",
+     "mass": 4.79,
+     "mass_error": 0.644808,
+     "radius": 2.633,
+     "radius_error": 0.0666055,
+     "period": 10.062022,
+     "period_error": 6.6e-05
+    },
+    {
+     "key": "k2-158-d",
+     "name": "K2-158 d",
+     "mass": 7.4,
+     "mass_error": 1.02429,
+     "radius": 2.881,
+     "radius_error": 0.0743115,
+     "period": 25.520693,
+     "period_error": 3.2e-05
+    }
+   ]
+  }
+ ]
+}

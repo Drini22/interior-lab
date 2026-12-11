@@ -1,6 +1,7 @@
 // Retained draws stay with the worker that sampled their stars. A sparse prefix of sorted
 // weights makes an exact CDF lookup cheap without storing a double per draw and quantity.
 import { HISTOGRAM_BINS, Posterior, orderedIndices, sumWeightSquares } from './posterior.mjs';
+import { columnSummary } from './parallel-summary.mjs';
 import { pairMoments } from './correlations.mjs';
 import { drawSystemBlock } from './system-posterior.mjs';
 import { singleBinPart } from './comparison-bins.mjs';
@@ -19,6 +20,14 @@ export class Shard {
     this.prefix = [];
     this.data = this.raw = this.selection = this.segments = null;
     this.drawIds = this.profileRanges = this.profileSelection = null;
+  }
+  // Work shared between the open workers that belongs to no run of this one: a range of the stars of a planet's scout,
+  // and the sorting, percentiles and histogram of one quantity of a small run.
+  scout({ obs, first, stars }) {
+    return this.engine.scout(obs, first, stars);
+  }
+  column(part) {
+    return columnSummary(part);
   }
   comparisonBins(query) {
     return singleBinPart(this.data, this.drawIds, query);
@@ -43,6 +52,10 @@ export class Shard {
   adopt({ blocks }) {
     this.blocks.push(...blocks);
     return blocks.length;
+  }
+  // The first stars of a run, drawn by the sampler itself while this worker was already drawing the next ones.
+  adoptFirst({ block }) {
+    this.blocks.unshift(block);
   }
   sample({ first, end, adaptive }) {
     const reports = [];

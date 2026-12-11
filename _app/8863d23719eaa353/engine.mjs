@@ -7,6 +7,7 @@ export const singleBudgets = {
   atlas: { target: 771909, cap: 52710, minStars: 1024 },
 };
 export const SEED = 0x6a09e667f3bcc909n;
+export const SCOUT_STARS = 80; // the stars of the scout that fits a planet's proposal
 
 export async function loadAsset(path, binary = false) {
   const response = await fetch(new URL(path, import.meta.url));
@@ -67,6 +68,14 @@ export async function openEngine(manifest, weights, moduleBytes) {
     forward: (features, scout = false) =>
       using(Float32Array.from(features), (p) => w.forward(p, Number(scout))),
     calibrate: (obs) => using(Float64Array.from(obs), (p) => w.calibrate(p)),
+    // The scout of ``calibrate`` by ranges of its SCOUT_STARS stars, so that several workers share it: four numbers
+    // per supported draw. ``calibrateFrom`` fits the proposal to the rows of all ranges, in the order of the stars.
+    scout(obs, first, stars) {
+      const n = using(Float64Array.from(obs), (p) => w.scout(p, first, stars));
+      return new Float64Array(w.memory.buffer, w.scout_rows(), 4 * n).slice();
+    },
+    calibrateFrom: (obs, rows) =>
+      using(Float64Array.from(obs), (o) => using(rows, (r) => w.calibrate_from(o, r, rows.length / 4))),
     proposal() {
       const count = w.proposal_len(),
         ptr = w.allocate(count * 4);

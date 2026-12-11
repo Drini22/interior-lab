@@ -1,3 +1,4 @@
+import { FollowWait } from './follow-wait.mjs';
 import { SystemView, wholeSystems, planetFields, starFields, measurements } from './system-view.mjs';
 import { fields, fromCase, parameters, temperature, validate } from './measurements.mjs';
 import { HOST, Posterior, variables, valueText, number, selectedRows } from './posterior.mjs';
@@ -46,6 +47,7 @@ let worker,
   timer,
   displayFrame,
   retriedSampler = false,
+  restartTimer = null, // a sampler that could not run is replaced when this fires
   openAsNew = false;
 let projection = 0,
   presets,
@@ -85,14 +87,14 @@ let pendingRun = null,
 // newer value already waits, and that value is launched as soon as the picture is on screen. Slower work (the chosen budget,
 // interior profiles, the planet, the prior and the comparison) starts when the knob has rested or is released.
 const SETTLE_MS = 200, // rest of a knob before the full run
-  SHOW_MS = 45, // a run that is not complete by then shows what it has
-  PATIENT_MS = 400, // the same for the full run after the knob has rested
+  PATIENT_MS = 400, // the full run after the knob has rested shows what it has when it is not complete by then
   STALL_MS = 1500, // a run with no picture by then no longer holds back the next value
+  RESTART_MS = 1000, // a sampler that could not run is replaced after this pause
   FOLLOW_MS = 70; // the length a run of several planets is given while a knob moves
 // Graphics-card mode: a switch of the activity panel, offered when the sampling worker finds a WebGPU adapter. The
 // processor's workers stay the reference; with the switch on, sampling runs on the card (gpu-sampler.mjs).
 const GPU_KEY = 'interior-lab-gpu';
-const graphics = { available: false, wanted: false, name: '', reason: 'Checking for WebGPU…', failure: '' };
+const graphics = { available: false, wanted: false, name: '', reason: 'Checking for WebGPU…', failure: '', profiles: null };
 try {
   graphics.wanted = localStorage.getItem(GPU_KEY) === 'on';
 } catch {}
@@ -106,15 +108,22 @@ function showGraphics() {
     !graphics.available
       ? 'Not available. ' + graphics.reason
       : onCard()
-        ? 'Sampling on ' +
-          graphics.name +
-          '. Its draws are those of the processor to about five digits, not bit for bit. Profiles stay on the processor.'
+        ? (graphics.profiles?.available === false
+            ? 'Sampling on ' + graphics.name + '; the profiles stay on the processor (' + graphics.profiles.reason + ').'
+            : 'Sampling and interior profiles on ' + graphics.name + '.') +
+          ' Its numbers are those of the processor to about five digits, not bit for bit.' +
+          ' While a knob of a single planet moves, the processor follows it: it is back sooner than a card.'
         : graphics.failure
           ? 'Switched off, the processor took over: ' + graphics.failure
           : 'Off. Available: ' + graphics.name + '.',
   );
   activity.mode(onCard());
+  profiles.card = onCard();
 }
+profiles.onCard = (status) => {
+  graphics.profiles = status;
+  showGraphics();
+};
 function graphicsStatus(status) {
   const was = onCard();
   // The card failed during a run: the workers finished it, and the mode is off until it is switched on again.
@@ -129,6 +138,8 @@ function graphicsStatus(status) {
   // The card became available with the switch remembered on: the posterior on screen is sampled again on the card.
   if (!was && onCard() && state.v) changed(true);
 }
+// How long a run that follows a knob of one planet is given to be complete, measured on this machine.
+const follow = new FollowWait();
 let live = false,
   settleTimer = null,
   flight = null,
@@ -546,6 +557,13 @@ function engineStatus(label, ready = false) {
   engine.classList.toggle('ready', ready);
   engine.lastChild.textContent = label;
 }
+// A run that follows a knob of one planet stays with the processor's workers in graphics-card mode too. Drawing its
+// thousand stars is a small part of such a run, the workers draw them while the sampler makes the first picture, and
+// a pass of the card is never shorter than one of its threads working through the draws of a star: the workers are
+// back sooner (measured: 14 against 21 ms on a desktop card, 22 against 35 ms on an Apple M1).
+const followedHere = (job) => !!job.live && !job.members;
+// Who is about to sample, for the panel, before the sampler has said so itself.
+const unitOf = (followedOnePlanet) => ({ card: onCard() && !followedOnePlanet ? graphics.name : null });
 function currentView() {
   return { revision: state.revision, filters: state.filters, brush: state.brush, member: plot?.member };
 }
@@ -578,7 +596,7 @@ function launch() {
     ...job,
     id,
     view,
-    gpu: onCard(),
+    gpu: onCard() && !followedHere(job),
     profiles: !job.live,
     member: plot?.member,
     context: overview.joint ? profileId() : undefined,
@@ -655,12 +673,14 @@ function inputWarning(err, temp) {
   text('input-warning', err || zone);
 }
 // The next value of a moving knob: at once when nothing is in flight or its picture is already shown, otherwise when that
-// picture arrives (showResult) or the run has taken too long to wait for.
+// picture arrives (showResult) or the run has taken too long to wait for. Only a run that follows the knob is waited
+// for: a full run in flight (the knob had rested, or the page had just opened) is for measurements the knob has left,
+// and on a slow machine it would hold the knob back for a second.
 function pace() {
   if (!pendingRun || timer != null) return;
   const now = performance.now();
   // After this task, so that values set together (a preset field and its error) make one run.
-  if (!flight || flight.shown || now - flight.at >= STALL_MS) {
+  if (!flight || flight.shown || !flight.live || now - flight.at >= STALL_MS) {
     timer = setTimeout(launch, 0);
     return;
   }
@@ -689,7 +709,7 @@ function changed(immediate = false, keep = false) {
       activity.set('prior', null);
       activity.set('filter', null);
       inspect(null);
-      activity.sampling('Preparing sampler', 'busy');
+      activity.sampling('Preparing sampler', 'busy', unitOf(!overview.joint));
     }
     clearTimeout(settleTimer);
     settleTimer = setTimeout(settle, SETTLE_MS);
@@ -756,7 +776,7 @@ function changed(immediate = false, keep = false) {
   }
   if (!overview.base || !state.data?.n) clearPosterior('Computing posterior…');
   else if (!knob && !keep) text('system-scope', 'Updating · showing the previous posterior');
-  if (!knob) activity.sampling('Preparing sampler', 'busy');
+  if (!knob) activity.sampling('Preparing sampler', 'busy', unitOf(false));
   pendingRun = {
     obs,
     members,
@@ -819,7 +839,9 @@ function showResult(r) {
     return;
   }
   if (r.type === 'sampling-progress' || r.progress != null) {
-    activity.sampling(r.summarizing ? 'Summarizing posterior' : 'Sampling', 'busy', r);
+    // A run that follows a knob is over in a frame or two: its steps are not named one after the other.
+    const followed = flight?.id === r.id && flight.live;
+    activity.sampling(r.summarizing && !followed ? 'Summarizing posterior' : 'Sampling', 'busy', r);
     return;
   }
   let error = r.error;
@@ -845,7 +867,23 @@ function showResult(r) {
       }
     }
     if (incomplete) worker.postMessage({ id: ++state.id, cancel: true });
+  } else if (error && !retriedSampler && inputsValid) {
+    // The sampler could not do the run at all: most often its engine found no room to start (see ``pagehide``
+    // below), or a file did not arrive. Once, a second later, a new sampler tries the same measurements; the page
+    // says Unavailable only if that fails too.
+    retriedSampler = true;
+    engineStatus('Updating sampler');
+    activity.sampling('Preparing sampler', 'busy');
+    clearTimeout(restartTimer);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      startSampler();
+      changed(true);
+    }, RESTART_MS);
+    return;
   }
+  // What the sampler that is about to be replaced still says is not shown.
+  if (error && restartTimer) return;
   if (error) {
     if (comparison.active) comparison.fail('Current posterior unavailable.');
     comparison.current = null;
@@ -873,19 +911,31 @@ function showResult(r) {
   // A narrow likelihood can miss all of the first 128 stars and still have posterior support.
   if (!r.done && !r.base.weight && overview.base?.hosts) return;
   const following_run = flight?.id === r.id && flight.live;
+  // The time a followed run of one planet took to be complete sets the wait of the next ones (follow-wait.mjs).
+  if (following_run && r.done && !overview.joint && !flight.timed) {
+    flight.timed = true;
+    follow.completed(performance.now() - flight.at);
+  }
   if (flight?.id === r.id && (flight.live || flight.patient) && !r.done && !r.heldShown) {
-    // A run that follows a knob shows one picture: the complete one if it comes within SHOW_MS, else what there is by then.
-    // The full run after the knob has rested replaces a picture of the same measurements, so it waits longer for its own.
-    const wait = flight.at + (flight.live ? SHOW_MS : PATIENT_MS) - performance.now();
+    // A run that follows a knob shows one picture: the complete one if it comes within the wait this machine's runs
+    // have earned, else what there is by then. The full run after the knob has rested replaces a picture of the same
+    // measurements, so it waits longer for its own.
+    const limit = flight.live ? (flight.limit ??= follow.limit()) : PATIENT_MS,
+      wait = flight.at + limit - performance.now(),
+      missed = () => flight?.id === r.id && flight.live && follow.missed(limit);
     if (wait > 0) {
       if (!held) heldTimer = setTimeout(() => {
         const picture = held;
         held = null;
-        if (picture) showResult({ ...picture, heldShown: true });
+        if (picture) {
+          missed();
+          showResult({ ...picture, heldShown: true });
+        }
       }, wait);
       held = r;
       return;
     }
+    missed();
   }
   if (held?.id === r.id) {
     clearTimeout(heldTimer);
@@ -1091,7 +1141,11 @@ function askSelection() {
 function shownStatistics() {
   let moments = false;
   for (const chart of overview.plots()) moments ||= chart.showCorrelation && !chart.compact;
-  return { quantiles: overview.markers.median || overview.markers.interval, moments };
+  // An open composition triangle draws its lines for the medians of the selection.
+  return {
+    quantiles: overview.markers.median || overview.markers.interval || overview.triangleOpen,
+    moments,
+  };
 }
 function updateSelection(dragging = false) {
   if (state.data?.n && (pendingRun || state.displayedRun !== state.id)) return;
@@ -1425,6 +1479,17 @@ function events() {
     });
   });
 }
+// A page that is left for another address may be kept whole by the browser for its back button, the workers frozen
+// with all they hold: up to forty-seven engine instances, and a browser's room for them is limited. After a handful
+// of kept pages the engines of the next one found none ("the interior profile model could not be loaded"). A page
+// that is kept therefore lets its workers go, and loads again when the visitor comes back to it.
+addEventListener('pagehide', (event) => {
+  if (!event.persisted) return;
+  for (const owner of [{ worker }, profiles, comparison, profiles.portrait]) owner?.worker?.terminate();
+});
+addEventListener('pageshow', (event) => {
+  if (event.persisted) location.reload();
+});
 function startSampler() {
   const url = new URL('./worker.mjs', import.meta.url);
   url.search = retriedSampler ? 'retry=' + Date.now() : 'posterior=4';
@@ -1451,17 +1516,20 @@ function startSampler() {
 async function start() {
   initControls();
   events();
-  const [catalogue, solarSystem] = await Promise.all(
-    ['cases', 'solar-20pc'].map(async (name) => {
+  const [catalogue, solarSystem, added] = await Promise.all(
+    ['cases', 'solar-20pc', 'systems'].map(async (name) => {
       const response = await fetch(new URL('./data/' + name + '.json', import.meta.url));
       if (!response.ok) throw new Error('Could not load the sample systems.');
       return response.json();
     }),
   );
   state.catalogue = catalogue;
+  overview.constants = catalogue.constants;
   startSampler();
   const selector = $('system');
   presets = wholeSystems(state.catalogue.cases);
+  // Systems entered from a table of measurements (tools/make_systems.py), after the Atlas's own and before the simulation.
+  for (const system of added.systems) presets.set(system.id, system);
   presets.set(solarSystem.id, solarSystem);
   const systems = [...presets.values()];
   selector.replaceChildren(
@@ -1477,6 +1545,8 @@ async function start() {
     systems[0];
   loadSystem(initial.id, requested);
   overview.showHostMatrix(query.get('host') === 'matrix');
+  // ``?triangle`` opens the composition triangle of the planet in focus.
+  if (query.has('triangle')) overview.showTriangle(overview.focus, true);
   document.querySelector('.inputs').inert = false;
   $('system-controls').inert = false;
   $('budget').disabled = false;

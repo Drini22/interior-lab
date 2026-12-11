@@ -15,7 +15,8 @@ const MASK = (1n << 64n) - 1n,
   GOLD = 0x9e3779b97f4a7c15n,
   f = Math.fround;
 export const GPU_PICKS = 4, // interiors kept per star and planet, as tuplesPerStar of system-posterior.mjs
-  MAX_DRAWS = 128;
+  MAX_DRAWS = 128,
+  MAX_PLANETS = 8; // planets in one pass; more go through in groups
 const SYSTEM_WORDS = 2 + GPU_PICKS * 8, // sum, positive draws, then id and seven coordinates per pick
   HEAD_WORDS = 5, // one planet: sum, sum of squares, draws inside the bounds, positive draws, retained rows
   ROW_WORDS = 9; // per draw: room for its id and for the eight numbers of its row
@@ -158,12 +159,10 @@ function shader(model) {
     scale = OUR_EARTH_RADIUS / R_EARTH,
     molarA = f(f(1 / f(18.01528)) - f(1 / f(2.23)));
   return /* wgsl */ `
-struct Params {
+struct Planet {
   seed: vec2<u32>,   // the stream of the draws
   pick: vec2<u32>,   // the stream of the picks among the draws of a star
   first: u32,        // the number of the first star of the table
-  offset: u32,       // the first star of this pass, in the table
-  count: u32,        // stars in this pass
   draws: u32,
   stride: u32,
   cuts: u32,         // guide cuts of the proposal: 0 or 3
@@ -173,12 +172,23 @@ struct Params {
   depth: f32,        // the measured transit depth
   error: f32,
   limit: f32,        // weights below it are thinned (one planet)
+  table: u32,        // where its proposal begins in T
+  stars: u32,        // where its stars begin in S
 }
-@group(0) @binding(0) var<uniform> P: Params;
+struct Pass {
+  offset: u32,       // the first star of this pass, in the tables
+  count: u32,        // stars in this pass
+  planets: u32,
+  unused: u32,
+  planet: array<Planet, ${MAX_PLANETS}>,
+}
+@group(0) @binding(0) var<uniform> U: Pass;
+// The planet of this thread: a pass has a row of threads for each planet (the second coordinate of a thread).
+var<private> P: Planet;
 @group(0) @binding(1) var<storage, read> F: array<f32>;       // the radius model
 @group(0) @binding(2) var<storage, read> M: array<u32>;       // its shapes
-@group(0) @binding(3) var<storage, read> T: array<f32>;       // the proposal table
-@group(0) @binding(4) var<storage, read> S: array<f32>;       // twelve numbers per star
+@group(0) @binding(3) var<storage, read> T: array<f32>;       // the proposal tables, planet after planet
+@group(0) @binding(4) var<storage, read> S: array<f32>;       // twelve numbers per star, planet after planet
 @group(0) @binding(5) var<storage, read_write> O: array<u32>;
 struct Blocks { m: array<mat4x4<f32>, ${model.blocks}> }
 struct Fours { v: array<vec4<f32>, ${model.fours}> }
@@ -235,7 +245,7 @@ struct Draw {
 fn planet(row: u32, s: u32, j: u32) -> Draw {
   var d: Draw;
   d.inside = false; d.kept = false; d.w = 0.0f;
-  let k = row * 12u;
+  let k = P.stars + row * 12u;
   let mass_scale = S[k]; let si_fe = S[k + 1u]; let ratio = S[k + 2u];
   let a0 = S[k + 3u]; let b1 = S[k + 4u]; let b2 = S[k + 5u]; let c1 = S[k + 6u]; let c2 = S[k + 7u];
   let teq0 = S[k + 8u]; let hill0 = S[k + 9u]; let depth0 = S[k + 10u];
@@ -265,8 +275,8 @@ fn planet(row: u32, s: u32, j: u32) -> Draw {
     // The proposal of proposal.rs: a curve for water chosen by the guide, a curve for gas chosen by water.
     let guide = base_guide - 0.27f * log(mass) + 0.22f * core_u;
     var band = 0u;
-    for (var c = 0u; c < P.cuts; c++) { if (guide >= T[2u + c]) { band = c + 1u; } }
-    let curves = 2u + P.cuts;
+    for (var c = 0u; c < P.cuts; c++) { if (guide >= T[P.table + 2u + c]) { band = c + 1u; } }
+    let curves = P.table + 2u + P.cuts;
     let first = curves + band * 9u * 65u;
     let tw = 64.0f * uw;
     let kw = min(u32(tw), 63u);
@@ -360,15 +370,16 @@ fn store(at: u32, id: u32, d: Draw) -> u32 {
 // Several planets: the sum of the weights of the star's draws and four interiors picked among them by weight.
 @compute @workgroup_size(64)
 fn system(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= P.count) { return; }
-  let row = P.offset + gid.x;
+  if (gid.x >= U.count || gid.y >= U.planets) { return; }
+  P = U.planet[gid.y];
+  let row = U.offset + gid.x;
   let s = P.first + row;
-  var out = gid.x * ${SYSTEM_WORDS}u;
+  var out = (gid.y * U.count + gid.x) * ${SYSTEM_WORDS}u;
   var weights: array<f32, ${MAX_DRAWS}>;
   var sum = 0.0f;
   var positive = 0u;
   var last = 0u;
-  if (S[row * 12u + 11u] > 0.5f) {
+  if (S[P.stars + row * 12u + 11u] > 0.5f) {
     for (var j = 0u; j < P.draws; j++) {
       let d = planet(row, s, j);
       weights[j] = d.w;
@@ -402,10 +413,11 @@ fn system(@builtin(global_invocation_id) gid: vec3<u32>) {
 // One planet: the star's sums, then the ids of the draws that survive the thinning, then their rows, each in a row.
 @compute @workgroup_size(64)
 fn single(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= P.count) { return; }
-  let row = P.offset + gid.x;
+  if (gid.x >= U.count || gid.y >= U.planets) { return; }
+  P = U.planet[gid.y];
+  let row = U.offset + gid.x;
   let s = P.first + row;
-  let out = gid.x * (${HEAD_WORDS}u + P.draws * ${ROW_WORDS}u);
+  let out = (gid.y * U.count + gid.x) * (${HEAD_WORDS}u + P.draws * ${ROW_WORDS}u);
   let ids = out + ${HEAD_WORDS}u;
   let rows = ids + P.draws;
   var sum = 0.0f;
@@ -413,7 +425,7 @@ fn single(@builtin(global_invocation_id) gid: vec3<u32>) {
   var inside = 0u;
   var positive = 0u;
   var retained = 0u;
-  if (S[row * 12u + 11u] > 0.5f) {
+  if (S[P.stars + row * 12u + 11u] > 0.5f) {
     for (var j = 0u; j < P.draws; j++) {
       let d = planet(row, s, j);
       if (d.inside) { inside++; }
@@ -441,7 +453,8 @@ fn single(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 }
 
-const PARAM_BYTES = 64;
+const PLANET_BYTES = 64,
+  PARAM_BYTES = 16 + MAX_PLANETS * PLANET_BYTES;
 
 // An adapter that computes on the processor (SwiftShader, llvmpipe): slower than the page's own workers.
 export function softwareAdapter(adapter) {
@@ -527,30 +540,42 @@ export async function openGpuSampler(manifest, weights, { powerPreference = 'hig
   const info = adapter.info ?? {};
   const name = [info.vendor, info.architecture || info.device, info.description].filter(Boolean).join(' · ');
   const timings = []; // [kind, draws, milliseconds] of the last waits, for measurements
+  // Where the time of the last block went, in milliseconds: the tables made by the engine, the card with the waits
+  // for it (and how many), and the reading of its answer.
+  const spent = { tables: 0, card: 0, waits: 0, read: 0 };
   const note = (entry) => {
     timings.push(entry);
+    spent.waits++;
     if (timings.length > 256) timings.splice(0, 128);
   };
-  // How many draws the card is given before the page waits for it. The answer of the card arrives with the next tick
-  // of the browser (about a frame) however small the work, so the passes of a run are sent together when they fit in
-  // a frame, and in pieces of about a frame when they do not: the card paints the page too.
+  // How many draws the card is given before the page waits for it. However few the stars, a pass takes as long as one
+  // thread of the card needs for the draws of its star (3 ms on an RTX 5090, 11 ms on an Apple M1; an empty round trip
+  // to the card takes 0.5 to 2 ms). The passes of a run are sent together when they fit in a frame, and in pieces of
+  // about a frame when they do not: the card paints the page too, and a second of sampling sent at once holds the
+  // page's own pictures back (on the M1, ten times longer than the same work in pieces).
   let batch = 1 << 18;
-  const FLOOR = 24, // milliseconds: a wait this short says only that the work fitted in a tick
+  const FLOOR = 24, // milliseconds: a wait this short says only that the piece was small
     SLICE = 16;
 
-  // ``parts``: one table of stars, one proposal and the numbers of one planet each. ``take(words, numbers, part)``
-  // reads what the shader wrote for a part (``words`` per star, as integers and as single-precision numbers) and its
-  // results are returned; null when ``alive`` says the run is no longer wanted.
+  // ``parts``: one table of stars, one proposal and the numbers of one planet each, all for the same stars. Up to
+  // MAX_PLANETS of them go through the card in one pass, a row of threads for each: passes run one after the other,
+  // and three planets in three passes took three times the least time of a pass whatever the number of stars.
+  // ``take(words, numbers, part)`` reads what the shader wrote for a part (``words`` per star, as integers and as
+  // single-precision numbers) and its results are returned; null when ``alive`` says the run is no longer wanted.
   async function compute(kind, parts, words, take, { alive = () => true, pace = true } = {}) {
-    const largest = Math.max(...parts.map((part) => part.table.length / 12)),
-      total = parts.reduce((n, part) => n + part.table.length / 12, 0);
-    const starBuffer = room('stars', largest * 48, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+    const began = performance.now();
+    spent.waits = 0;
+    const stars = parts[0].table.length / 12,
+      total = parts.length * stars,
+      most = Math.min(parts.length, MAX_PLANETS);
+    if (parts.some((part) => part.table.length !== 12 * stars)) throw Error('The planets of a run share their stars.');
+    const starBuffer = room('stars', most * stars * 48, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
       tableBuffer = room(
         'proposal',
-        Math.max(...parts.map((part) => part.proposal.byteLength)),
+        parts.reduce((n, part) => n + part.proposal.byteLength, 0),
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       ),
-      out = room('out', largest * words * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
+      out = room('out', most * stars * words * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
       read = room('read', total * words * 4, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     const group = device.createBindGroup({
       layout,
@@ -561,46 +586,62 @@ export async function openGpuSampler(manifest, weights, { powerPreference = 'hig
     });
     const bytes = new ArrayBuffer(PARAM_BYTES),
       view = new DataView(bytes);
-    let pending = 0, // draws sent since the last wait
-      before = 0; // stars of the parts before this one
+    let pending = 0; // draws sent since the last wait
     const settle = async () => {
       const tic = performance.now();
       await device.queue.onSubmittedWorkDone();
       const ms = performance.now() - tic;
       note([kind, pending, +ms.toFixed(2)]);
-      // A wait of a tick says the piece was small: the next is four times larger. A longer one gives the card's speed.
+      // A short wait says the piece was small: the next is four times larger. A longer one gives the card's speed.
       if (ms < FLOOR) batch = Math.min(2 ** 30, batch * 4);
       else batch = Math.max(1 << 14, Math.round((pending * SLICE) / ms));
       pending = 0;
     };
-    for (const part of parts) {
-      const { table, proposal, fields } = part,
-        stars = table.length / 12,
-        draws = fields.draws;
+    for (let from = 0; from < parts.length; from += MAX_PLANETS) {
+      const together = parts.slice(from, from + MAX_PLANETS);
       // The queue keeps the order of writes and passes: a pass sees the stars and the numbers written before it.
-      device.queue.writeBuffer(starBuffer, 0, table);
-      device.queue.writeBuffer(tableBuffer, 0, proposal);
-      [...fields.seed, ...fields.pick, fields.first, 0, 0, draws, (draws + 15) & ~15, proposal[1]].forEach(
-        (v, i) => view.setUint32(4 * i, v, true),
-      );
-      [fields.mass, fields.massSigma, fields.orbitSigma, fields.depth, fields.error, proposal[0]].forEach((v, i) =>
-        view.setFloat32(40 + 4 * i, v, true),
-      );
+      let at = 0, // numbers of the proposals before this planet's
+        draws = 0; // draws of one star over the planets of the pass
+      together.forEach(({ table, proposal, fields }, p) => {
+        device.queue.writeBuffer(starBuffer, p * stars * 48, table);
+        device.queue.writeBuffer(tableBuffer, at * 4, proposal);
+        const base = 16 + p * PLANET_BYTES;
+        [...fields.seed, ...fields.pick, fields.first, fields.draws, (fields.draws + 15) & ~15, proposal[1]].forEach(
+          (v, i) => view.setUint32(base + 4 * i, v, true),
+        );
+        [fields.mass, fields.massSigma, fields.orbitSigma, fields.depth, fields.error, proposal[0]].forEach((v, i) =>
+          view.setFloat32(base + 32 + 4 * i, v, true),
+        );
+        view.setUint32(base + 56, at, true);
+        view.setUint32(base + 60, p * stars * 12, true);
+        at += proposal.length;
+        draws += fields.draws;
+      });
+      view.setUint32(8, together.length, true);
       let done = 0;
       while (done < stars) {
         if (lost) throw Error(lost);
         const count = Math.min(stars - done, Math.max(64, 64 * Math.ceil((batch - pending) / draws / 64)));
-        view.setUint32(20, done, true);
-        view.setUint32(24, count, true);
+        view.setUint32(0, done, true);
+        view.setUint32(4, count, true);
         device.queue.writeBuffer(params, 0, bytes);
         const encoder = device.createCommandEncoder(),
           pass = encoder.beginComputePass();
         pass.setPipeline(pipelines[kind]);
         pass.setBindGroup(0, group);
-        pass.dispatchWorkgroups(Math.ceil(count / 64));
+        pass.dispatchWorkgroups(Math.ceil(count / 64), together.length);
         pass.end();
-        // Each pass writes from the start of ``out``; its stars are copied to their place for reading.
-        encoder.copyBufferToBuffer(out, 0, read, (before + done) * words * 4, count * words * 4);
+        // Each pass writes from the start of ``out``, planet after planet; its stars are copied to their place for
+        // reading, where every planet has all its stars in a row.
+        together.forEach((_, p) =>
+          encoder.copyBufferToBuffer(
+            out,
+            p * count * words * 4,
+            read,
+            ((from + p) * stars + done) * words * 4,
+            count * words * 4,
+          ),
+        );
         device.queue.submit([encoder.finish()]);
         done += count;
         pending += count * draws;
@@ -609,7 +650,6 @@ export async function openGpuSampler(manifest, weights, { powerPreference = 'hig
           if (!alive()) return null;
         }
       }
-      before += stars;
     }
     if (lost) throw Error(lost);
     const tic = performance.now();
@@ -618,19 +658,21 @@ export async function openGpuSampler(manifest, weights, { powerPreference = 'hig
     if (pending) {
       note([kind, pending, +ms.toFixed(2)]);
       if (ms < FLOOR) batch = Math.min(2 ** 30, batch * 4);
-    }
+    } else spent.waits++;
+    spent.card = performance.now() - began;
     // The answer is read where the card mapped it: ``take`` copies what it keeps before the buffer is given back.
     const mapped = read.getMappedRange(0, total * words * 4);
     try {
       let at = 0;
       return parts.map((part, index) => {
-        const count = (part.table.length / 12) * words,
+        const count = stars * words,
           result = take(new Uint32Array(mapped, at, count), new Float32Array(mapped, at, count), index);
         at += count * 4;
         return result;
       });
     } finally {
       read.unmap();
+      spent.read = performance.now() - began - spent.card;
     }
   }
 
@@ -646,6 +688,7 @@ export async function openGpuSampler(manifest, weights, { powerPreference = 'hig
     name: name || 'graphics card',
     info,
     timings,
+    spent,
     get lost() {
       return lost;
     },
@@ -653,13 +696,16 @@ export async function openGpuSampler(manifest, weights, { powerPreference = 'hig
     // As drawSystemBlock of system-posterior.mjs, for all the stars at once.
     async systemBlock(engine, members, first, stars, { seed = SEED, draws = MAX_DRAWS, alive, pace } = {}) {
       if (draws > MAX_DRAWS) throw Error('Too many draws per star for the graphics card.');
-      const hosts = engine.hosts(members[0].obs, first, stars, seed),
+      const tic = performance.now(),
+        hosts = engine.hosts(members[0].obs, first, stars, seed),
         logWeights = new Float64Array(stars),
-        planets = {};
+        planets = {},
+        tables = members.map((p) => engine.starTable(p.obs, hosts));
+      spent.tables = performance.now() - tic;
       const answers = await compute(
         'system',
-        members.map((p) => ({
-          table: engine.starTable(p.obs, hosts),
+        members.map((p, m) => ({
+          table: tables[m],
           proposal: p.proposal,
           fields: {
             ...streams(seed, p.stream),

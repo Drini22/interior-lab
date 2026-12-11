@@ -165,7 +165,9 @@ export class CpuActivity {
         const work = p.progress[key],
           error = p.errors[key] || p.errors.base;
         if (error) job = { state: 'error', label: 'Profiles unavailable', detail: error };
-        else if (work) job = profileStep(work);
+        // The profile worker says who computes the batch in hand: the card in graphics-card mode, unless the batch
+        // is small or the card unusable. The draws of the profiles and their bands are the processor's work.
+        else if (work) job = { ...profileStep(work), card: !!work.card };
         else if (!p.ready) job = { state: 'waiting', label: 'Waiting for sampling' };
         else if (key === 'selected' && p.dragging) job = { state: 'waiting', label: 'Brush preview' };
         else if (result && !result.preview)
@@ -221,8 +223,9 @@ export class CpuActivity {
     const lead = this.jobs.get(key);
     const subject = ['base', 'selected', 'inspected'].includes(key) ? this.member : this.system;
     $('cpu-activity').dataset.state = lead?.state ?? 'ready';
-    // The sampling of a run in graphics-card mode is the card's work; the profiles stay with the processor.
-    const unit = key === 'sampling' && (lead?.card ?? this.card) ? 'GPU' : 'CPU';
+    // In graphics-card mode the sampling of a run is the card's work (unless the run says otherwise: one planet
+    // followed by a knob stays with the workers), and so is the model of the profiles.
+    const unit = (key === 'sampling' ? (lead?.card ?? this.card) : lead?.card) ? 'GPU' : 'CPU';
     write($('cpu-task'), lead ? (active.length ? unit + ' · ' : '') + lead.label : (this.card ? 'GPU' : 'CPU') + ' idle');
     const scope = key === 'selected' ? 'selection' : '';
     const extra = active.length > 1 ? '+' + (active.length - 1) + ' more' : '';

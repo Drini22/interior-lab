@@ -1,4 +1,5 @@
 import { PairPlot } from './plot.mjs';
+import { TrianglePlot } from './triangle-plot.mjs';
 import { summarizeIndexed } from './parallel-summary.mjs';
 import { fields, fromCase } from './measurements.mjs';
 import { HOST, number, valueText, variables } from './posterior.mjs';
@@ -53,6 +54,19 @@ function hostMarginals(summary) {
     weight: host[0].weight,
   };
 }
+// What the marks of a composition triangle mean. The colours are the chart's own, in either appearance.
+const TRIANGLE_KEY =
+  '<p class="triangle-key">' +
+  '<span><svg viewBox="0 0 26 12" aria-hidden="true"><line class="level" x1="1" y1="6" x2="25" y2="6"/></svg>' +
+  'Radius of the median planet</span>' +
+  '<span><svg viewBox="0 0 26 12" aria-hidden="true"><rect class="band" x="1" y="1" width="24" height="10"/>' +
+  '<line class="edge" x1="1" y1="1" x2="25" y2="1"/><line class="edge" x1="1" y1="11" x2="25" y2="11"/>' +
+  '<line class="measured" x1="1" y1="6" x2="25" y2="6"/></svg>Measured radius ± 1σ</span>' +
+  '<span><svg viewBox="0 0 26 12" aria-hidden="true"><line class="limit" x1="1" y1="6" x2="25" y2="6"/></svg>' +
+  'Largest core for the median star</span>' +
+  '<span><svg viewBox="0 0 26 12" aria-hidden="true"><rect class="outside" x="1" y="1" width="24" height="10"/>' +
+  '<path class="outside-lines" d="M3 11 11 1M9 11 17 1M15 11 23 1"/></svg>Outside the prior</span>' +
+  '<span>Shares of the planet without its H/He</span></p>';
 function matrixLayout(plot, toggle, correlation, expanded, name) {
   const n = plot.axes.length;
   plot.compact = !expanded;
@@ -113,6 +127,9 @@ export class SystemView {
     this.axes = [...variables.keys()];
     this.tool = 'box';
     this.correlationCutoff = 0.3;
+    // The planets whose composition triangle is open, and the catalogue's constants its lines need.
+    this.triangles = new Set();
+    this.constants = null;
     this.hostPlot = new PairPlot($('host-plot'), brush, inspectDraw, hostFields);
     this.hostPlot.member = HOST;
     this.hostPlot.markers = this.markers;
@@ -152,7 +169,10 @@ export class SystemView {
     this.system = system;
     if (reuse) return;
     this.record = this.base = this.selected = this.cloud = this.expanded = null;
-    for (const row of this.planetCells.values()) row.plot.dispose();
+    for (const row of this.planetCells.values()) {
+      row.plot.dispose();
+      row.triangle.dispose();
+    }
     this.planetCells.clear();
     const rows = $('system-planet-rows');
     rows.replaceChildren();
@@ -165,12 +185,22 @@ export class SystemView {
         button = tag('button', p.name, 'system-member'),
         expand = tag('button', '', 'outline matrix-toggle'),
         correlation = tag('button', '', 'outline correlation-toggle'),
+        shape = tag('button', null, 'outline triangle-toggle'),
         wrap = tag('div', null, 'plot-wrap'),
+        triangleBox = tag('div', null, 'triangle-wrap'),
         canvas = tag('canvas');
       row.dataset.planet = p.key;
       row.setAttribute('aria-label', p.name + ' posterior');
       wrap.id = 'planet-distribution-' + i;
-      button.type = expand.type = 'button';
+      button.type = expand.type = shape.type = 'button';
+      triangleBox.id = 'planet-triangle-' + i;
+      triangleBox.hidden = true;
+      triangleBox.innerHTML = TRIANGLE_KEY;
+      shape.innerHTML =
+        '<svg viewBox="0 0 20 18" aria-hidden="true"><path d="M10 2.4 17.8 15.8H2.2Z"/></svg>';
+      shape.title = 'Core, mantle and water of the draws as a triangle, with the lines of equal radius';
+      shape.setAttribute('aria-controls', triangleBox.id);
+      shape.onclick = () => this.showTriangle(p.key, !this.triangles.has(p.key));
       button.dataset.member = p.key;
       button.title = 'View interior profiles for ' + p.name;
       button.setAttribute('aria-controls', 'radius-figure');
@@ -184,7 +214,7 @@ export class SystemView {
           ' posterior. Drag to brush. Use Enter or the arrow keys to inspect a draw, or Escape to clear.',
       );
       wrap.append(canvas);
-      row.append(button, correlation, expand, wrap);
+      row.append(button, correlation, shape, expand, wrap, triangleBox);
       rows.append(row);
       const member = this.joint ? p.key : null;
       const plot = new PairPlot(canvas, this.brush, this.inspectDraw);
@@ -192,7 +222,10 @@ export class SystemView {
       plot.markers = this.markers;
       plot.tool = this.tool;
       const controls = correlationControl(plot, correlation, wrap.id, p.name, this);
-      this.planetCells.set(p.key, { button, correlation: controls, expand, wrap, plot });
+      const triangle = new TrianglePlot(triangleBox, plot, () => this.triangleContext(p.key), this.inspectDraw);
+      plot.companion = triangle;
+      this.planetCells.set(p.key, { button, correlation: controls, expand, shape, wrap, plot, triangle });
+      this.showTriangle(p.key, this.triangles.has(p.key));
     }
     this.setFocus(focus);
   }
@@ -214,6 +247,31 @@ export class SystemView {
     if (key != null && key !== this.focus) this.select(key);
     this.expanded = key;
     this.layout();
+  }
+  // The composition triangle of one planet, under its histograms. Each planet has its own.
+  showTriangle(key, open) {
+    const row = this.planetCells.get(key);
+    if (!row) return;
+    if (open) this.triangles.add(key);
+    else this.triangles.delete(key);
+    const name = row.button.textContent;
+    row.shape.setAttribute('aria-expanded', String(open));
+    row.shape.setAttribute('aria-label', (open ? 'Hide' : 'Show') + ' composition triangle for ' + name);
+    row.triangle.show(open);
+  }
+  get triangleOpen() {
+    for (const key of this.triangles) if (this.planetCells.has(key)) return true;
+    return false;
+  }
+  // What a triangle needs beyond its planet's draws: the measurements of the planet and of its star, and the
+  // summary of the host draws shown, for the star at their medians.
+  triangleContext(key) {
+    return {
+      member: this.system.members.find((p) => p.key === key),
+      star: this.system.host,
+      host: (this.selected ?? this.base)?.host,
+      constants: this.constants,
+    };
   }
   showHostMatrix(expanded) {
     matrixLayout(

@@ -1,4 +1,4 @@
-import { loadAsset, openEngine, SINGLE_DRAWS, singleBudgets } from './engine.mjs';
+import { loadAsset, openEngine, SCOUT_STARS, SINGLE_DRAWS, singleBudgets } from './engine.mjs';
 import {
   hostCatalogue,
   hostForRows,
@@ -8,6 +8,7 @@ import {
 } from './single-hosts.mjs';
 import { DISPLAY_DRAWS, Posterior, effectiveSize, sumWeightSquares } from './posterior.mjs';
 import {
+  orderedMembers,
   prepareSystem,
   SystemEnsemble,
   systemBudgets,
@@ -17,7 +18,13 @@ import {
 } from './system-posterior.mjs';
 import { Shard } from './shard.mjs';
 import { sampleProfileRows, sampleProfileShards } from './profile-draws.mjs';
-import { indexedSummary, summarizeIndexed, exactSummary, pooledCloud } from './parallel-summary.mjs';
+import {
+  indexedSummary,
+  sharedSummary,
+  summarizeIndexed,
+  exactSummary,
+  pooledCloud,
+} from './parallel-summary.mjs';
 import { priorHistograms } from './prior.mjs';
 import { pooledBins, systemBins } from './comparison-bins.mjs';
 import { openGpuSampler, softwareAdapter } from './gpu-sampler.mjs';
@@ -84,7 +91,8 @@ async function probeCard() {
     cardStatus(false, error.message || 'WebGPU is not available.');
   }
 }
-const remotes = [];
+const remotes = [],
+  open = []; // the sampling workers that are open now, for work that belongs to no run of theirs (scouts, summaries)
 let threadLimit = Math.min(16, Math.max(1, (navigator.hardwareConcurrency || 4) - 1));
 let inline,
   previousLanes = [];
@@ -98,6 +106,7 @@ async function connect() {
     failed;
   const fail = (error) => {
     failed = error;
+    if (open.includes(call)) open.splice(open.indexOf(call), 1);
     for (const job of pending.values()) job.reject(error);
     pending.clear();
     w.terminate();
@@ -132,14 +141,27 @@ async function connect() {
   call.close = () => fail(new LaneUnavailable('Sampling worker closed'));
   try {
     await call('init', await assets);
+    open.push(call);
     return call;
   } catch (e) {
     fail(e);
     throw e;
   }
 }
+// Workers that could not open are asked for again, three times at most and ten seconds apart: a browser that was
+// short of room when the page opened (see ``pagehide`` in app.mjs) has it back a moment later, and the page would
+// otherwise sample with the few it got for as long as it stays open.
+const allowed = threadLimit;
+let reopenAt = 0,
+  reopened = 0;
+const laneCount = (budget) => Math.min(threadLimit, budget === 'explore' ? 8 : 16);
 async function lanesFor(budget) {
-  const count = Math.min(threadLimit, budget === 'explore' ? 8 : 16);
+  if (reopenAt && performance.now() >= reopenAt) {
+    threadLimit = allowed;
+    reopenAt = 0;
+    reopened++;
+  }
+  const count = laneCount(budget);
   if (count > 1) {
     while (remotes.length < count) remotes.push(connect());
     const settled = await Promise.allSettled(remotes.slice(0, count));
@@ -148,6 +170,7 @@ async function lanesFor(budget) {
     // A browser may deny nested workers or allow fewer workers than advertised.
     remotes.splice(0, remotes.length, ...good.map((fn) => Promise.resolve(fn)));
     threadLimit = Math.max(good.length, 1);
+    if (reopened < 3) reopenAt = performance.now() + 10000;
     if (good.length) return good;
   }
   if (remotes.length) return [await remotes[0]];
@@ -156,6 +179,42 @@ async function lanesFor(budget) {
     inline = (op, args) => Promise.resolve(shard[op](args));
   }
   return [inline];
+}
+// The scout that fits the proposal of a planet (``engine.calibrate``) costs as much as drawing a thousand stars, on one
+// thread. The open sampling workers share it: ranges of its stars, put together in their order, are the engine's own
+// rows, and the proposal fitted to them is the engine's own. Until the workers are open (the first run of a page) and
+// on a single core the engine runs the scout itself. Returns the proposal of each planet, in the order given; the
+// engine is left calibrated for the last one, as after ``calibrate``.
+async function scoutedProposals(engine, planets) {
+  const lanes = open.slice(0, 16);
+  if (lanes.length < 2)
+    return planets.map((obs) => {
+      engine.calibrate(obs);
+      return engine.proposal();
+    });
+  const parts = Math.min(lanes.length, SCOUT_STARS),
+    ranges = planets.flatMap((obs, p) =>
+      Array.from({ length: parts }, (_, i) => {
+        const first = Math.floor((SCOUT_STARS * i) / parts);
+        return lanes[(p * parts + i) % lanes.length]('scout', {
+          obs,
+          first,
+          stars: Math.floor((SCOUT_STARS * (i + 1)) / parts) - first,
+        });
+      }),
+    ),
+    rows = await Promise.all(ranges);
+  return planets.map((obs, p) => {
+    const mine = rows.slice(p * parts, (p + 1) * parts),
+      all = new Float64Array(mine.reduce((n, r) => n + r.length, 0));
+    let at = 0;
+    for (const r of mine) {
+      all.set(r, at);
+      at += r.length;
+    }
+    engine.calibrateFrom(obs, all);
+    return engine.proposal();
+  });
 }
 function localCloud(rows, d) {
   const cloud = new Float32Array(d.cloud.length * 8);
@@ -218,9 +277,51 @@ async function run(job) {
   const tic = performance.now();
   // Draws kept by the card are replayed although the engine may find one just outside a bound.
   engine.lenient(!!sampler);
-  engine.calibrate(obs);
-  const proposal = engine.proposal(),
-    head = engine.sample(0, 128),
+  const [proposal] = await scoutedProposals(engine, [obs]);
+  current(id);
+  // Where the time of the run goes, as for a system: the scout, the first 128 stars with their picture, the other
+  // stars, and the summary of all draws.
+  const phases = { calibration: performance.now() - tic };
+  // Contiguous, deterministic ranges of stars for the sampling workers.
+  const dispatch = (lanes, from, end) =>
+    Promise.all(
+      lanes.map((lane, i) =>
+        lane('sample', {
+          first: from + Math.floor(((end - from) * i) / lanes.length),
+          end: from + Math.floor(((end - from) * (i + 1)) / lanes.length),
+          adaptive: !fixed,
+        }),
+      ),
+    );
+  // How far a round goes from ``from`` stars: to the checkpoint where the draws so far predict the goal (before any
+  // draw, ``ess`` null: the least number of stars), within what the workers take at once.
+  const reach = (lanes, from, ess) => {
+    const predicted = ess === null ? minStars : Math.max(minStars, (from * target) / Math.max(ess, 1));
+    const boundary = 128 + 384 * Math.max(1, Math.ceil((predicted - 128) / 384));
+    return Math.min(
+      cap,
+      from + Math.min(1536, fixed ? 1536 : 768) * lanes.length,
+      fixed ? cap : Math.max(from + 384, boundary),
+    );
+  };
+  // Open workers start on the stars after the first 128 at once, to the checkpoint that the least number of stars
+  // asks for, while this thread draws the first 128 and their picture. (The workers of the first run of a page are
+  // still opening: there the first picture comes before them, as it always did.)
+  let ahead = null;
+  if (!sampler && laneCount(budget) > 1 && open.length >= laneCount(budget)) {
+    const early = await pool;
+    current(id);
+    const begun = Promise.all(
+        early.map((lane) => lane('begin', { obs, proposal, solarInJupiter, lenient: false })),
+      ),
+      end = reach(early, 128, null),
+      reports = dispatch(early, 128, end);
+    ahead = { begun, end, reports };
+    // A run that is superseded before it asks for them leaves them unread.
+    begun.catch(() => {});
+    reports.catch(() => {});
+  }
+  const head = engine.sample(0, 128),
     stats = head.stats.slice();
   let stars = 128,
     retained = head.rows.length / 8;
@@ -262,6 +363,7 @@ async function run(job) {
     },
     sumWeightSquares(p.weights),
   );
+  phases.first = performance.now() - tic - phases.calibration;
   const lanes = await pool;
   current(id);
   for (const lane of previousLanes) if (!lanes.includes(lane)) lane('release', {}).catch(() => {});
@@ -348,28 +450,16 @@ async function run(job) {
       ess = effectiveSize(stats[0], stats[1]);
     }
   }
-  if (!sampler || retained > 75000) await begin(!!sampler);
+  if (ahead) {
+    // The first worker keeps the first 128 stars in front of the ones it has drawn meanwhile.
+    await ahead.begun;
+    await lanes[0]('adoptFirst', { block: { first: 0, rows: head.rows, ids: head.ids } });
+  } else if (!sampler || retained > 75000) await begin(!!sampler);
   current(id);
   while (!done) {
-    // Dispatch contiguous, deterministic star ranges. Adaptive batches can speculate ahead,
-    // but only the first qualifying serial checkpoint is retained.
-    const predicted = Math.max(minStars, (stars * target) / Math.max(ess, 1));
-    const boundary = 128 + 384 * Math.max(1, Math.ceil((predicted - 128) / 384));
-    const end = Math.min(
-      cap,
-      stars + Math.min(1536, fixed ? 1536 : 768) * lanes.length,
-      fixed ? cap : Math.max(stars + 384, boundary),
-    );
-    const from = stars;
-    const reports = await Promise.all(
-      lanes.map((lane, i) =>
-        lane('sample', {
-          first: from + Math.floor(((end - from) * i) / lanes.length),
-          end: from + Math.floor(((end - from) * (i + 1)) / lanes.length),
-          adaptive: !fixed,
-        }),
-      ),
-    );
+    // Adaptive batches can speculate ahead, but only the first qualifying serial checkpoint is retained.
+    const reports = await (ahead ? ahead.reports : dispatch(lanes, stars, reach(lanes, stars, ess)));
+    ahead = null;
     current(id);
     for (const b of reports.flat().sort((a, b) => a.first - b.first)) {
       for (let j = 0; j < stats.length; j++) stats[j] += b.stats[j];
@@ -394,7 +484,8 @@ async function run(job) {
     // Inline execution on a single-core device must also yield so that edits can cancel it.
     if (lanes.length === 1 && !done) await new Promise((r) => setTimeout(r, 0));
   }
-  const ms = performance.now() - tic;
+  const sampled = performance.now() - tic;
+  phases.sampling = sampled - phases.calibration - phases.first;
   let local = null,
     profileSample = null,
     cloudIds = null,
@@ -437,7 +528,8 @@ async function run(job) {
         sampleProfileRows(raw, ids, engine, filters, brush, stage.budget, stage, local.host);
     local = new Posterior(raw);
     drawSquares = sumWeightSquares(local.weights);
-    base = indexedSummary(local, [], null);
+    base = await sharedSummary(local, open.slice(0, 8));
+    current(id);
     hostWeights = retainedHostWeights(stars, ids, local.weights);
     cloud = localCloud(raw, local);
     cloudIds = Uint32Array.from(local.cloud, (i) => ids[i]);
@@ -509,9 +601,13 @@ async function run(job) {
     hostColumns: hosts.columns,
     revision: requested.revision,
   };
+  // The time of the run is the whole of it, as for several planets: scout, stars and summary.
+  const ms = performance.now() - tic;
+  phases.summary = ms - sampled;
   publish(
     {
       ms,
+      phases,
       workers: sampler ? 0 : lanes.length,
       card: sampler?.name ?? null,
       done: true,
@@ -578,14 +674,24 @@ async function runSystem(job) {
   const lanes = sampler ? [] : await lanesFor(budget);
   current(id);
   const tic = performance.now(),
-    members = prepareSystem(engine, job.members),
+    proposals = await scoutedProposals(
+      engine,
+      orderedMembers(job.members).map((p) => p.obs),
+    );
+  current(id);
+  const members = prepareSystem(engine, job.members, proposals),
     phases = { calibration: performance.now() - tic };
+  // On the card no run opens the sampling workers, and the scouts of the next run want them.
+  if (sampler) lanesFor('explore').catch(() => {});
   engine.lenient(!!sampler);
   for (const lane of previousLanes) if (!lanes.includes(lane)) lane('release', {}).catch(() => {});
   previousLanes = lanes;
   // A run that follows a moving knob asks for fewer shared stars than its budget (``job.stars``).
+  // Rounds of at most 128 stars per worker, all of one size: with fixed packets of 128 a run of a few stars more than
+  // the workers take at once waited for one worker to draw the remainder alone, as long again as the whole round.
   const stars = job.stars ?? systemBudgets[budget],
-    chunk = 128,
+    rounds = Math.ceil(stars / (128 * Math.max(1, lanes.length))),
+    chunk = Math.ceil(stars / (rounds * Math.max(1, lanes.length))),
     blocks = [];
   if (sampler) {
     // Every star of every planet on the graphics card, in one block.
@@ -599,6 +705,13 @@ async function runSystem(job) {
     }
     current(id);
     blocks.push(block);
+    // The parts of the sampling on the card: the engine's tables, the card with its waits, the reading of its answer.
+    Object.assign(phases, {
+      cardTables: sampler.spent.tables,
+      cardWork: sampler.spent.card,
+      cardWaits: sampler.spent.waits,
+      cardRead: sampler.spent.read,
+    });
     self.postMessage({
       type: 'sampling-progress',
       id,
@@ -636,7 +749,8 @@ async function runSystem(job) {
   }
   current(id);
   phases.sampling = performance.now() - tic - phases.calibration;
-  const system = new SystemEnsemble(blocks, members, job.solarInJupiter);
+  const system = await SystemEnsemble.shared(open.slice(0, 16), blocks, members, job.solarInJupiter);
+  current(id);
   phases.summary = performance.now() - tic - phases.calibration - phases.sampling;
   ready = {
     phases,
