@@ -1,6 +1,7 @@
 // The adaptive P18 model returns its native mass and radius grids for each draw.
 import { profileColumns, storeColumn, weightedProfileColumn } from './profile-bands.mjs';
-import { loadProfileModel, openProfileEngine, recordBytes } from './profile-engine.mjs';
+import { loadProfileModel, openProfileEngine, openProfileExports, recordBytes } from './profile-engine.mjs';
+import { openGpuProfiles } from './gpu-profiles.mjs';
 
 export const jointModel = 'p18-monotone-recycled-atmosphere';
 export const quantities = {
@@ -133,10 +134,12 @@ export function portraitProfile(p) {
 
 const unavailable = 'The interior profile model could not be loaded. Please try again.';
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
-// The profile model runs in the browser (profile-engine.mjs). A few engines in workers of their own share the planets of
-// a request; where a worker cannot start another worker, one engine runs here.
-const laneCount = () =>
-  typeof Worker === 'undefined' ? 0 : Math.max(0, Math.min(4, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
+// The profile model runs in the browser (profile-engine.mjs). Engines in workers of their own share the planets of a
+// request: one for every processor core but one, twelve at most (an engine holds 17 MB of tables). Where a worker
+// cannot start another worker, one engine runs here.
+export const profileLanes = () =>
+  typeof Worker === 'undefined' ? 0 : Math.max(0, Math.min(12, (globalThis.navigator?.hardwareConcurrency || 4) - 1));
+const laneCount = profileLanes;
 function openLane(model) {
   const worker = new Worker(new URL('./profile-engine-worker.mjs', import.meta.url), { type: 'module' });
   const waiting = [];
@@ -164,20 +167,28 @@ function openLane(model) {
       }),
   };
 }
+// The compiled module and the tables are fetched once, for the engines and for the graphics card's helper.
+let modelLoad;
+const profileModel = () =>
+  (modelLoad ??= loadProfileModel().catch((error) => {
+    modelLoad = undefined;
+    throw error;
+  }));
 let engines;
 async function openEngines() {
-  const model = await loadProfileModel();
-  let lanes = [];
+  const model = await profileModel();
+  // As many engines as could be opened. A browser short of room for some of them (see ``pagehide`` in app.mjs)
+  // still has the others: one that failed used to send all of them away, and a single engine did the work of twelve.
+  const tried = [];
   try {
-    lanes = Array.from({ length: laneCount() }, () => openLane(model));
-    await Promise.all(lanes.map((lane) => lane.ready));
-  } catch {
-    for (const lane of lanes) lane.close();
-    lanes = [];
-  }
+    for (let k = laneCount(); k > 0; k--) tried.push(openLane(model));
+  } catch {}
+  const opened = await Promise.allSettled(tried.map((lane) => lane.ready)),
+    lanes = tried.filter((lane, k) => opened[k].status === 'fulfilled' || lane.close());
   return { lanes, local: lanes.length ? null : await openProfileEngine(model) };
 }
-export async function fetchFields(rows, signal) {
+// The records of planets from the engines: the pool's workers, or the one engine here.
+async function engineRecords(rows, signal) {
   let e;
   try {
     e = await (engines ??= openEngines());
@@ -218,7 +229,82 @@ export async function fetchFields(rows, signal) {
       }
       e.local(rows[i], records, i * recordBytes);
     }
-  return unpackFields(records.buffer, rows);
+  return records;
+}
+
+// Graphics-card mode (gpu-profiles.mjs): the corrections of ordinary and cold planets run on the card, an engine here
+// prepares and finishes them, and the planets the card does not take or does not settle go to the engines above.
+// ``cardListener`` is told once which card works, or why none does.
+let cardLoad = null,
+  cardListener = null,
+  cardTold = null;
+export const CARD_BATCH = 1024; // planets asked for at once in this mode: the card answers no sooner for fewer
+const CARD_LEAST = 24; // fewer planets than this are quicker on the engines
+// Whether a batch of this many planets goes to the card, for the page's panel: a small one is quicker on the engines,
+// and so is every batch once the card has been found unusable.
+export const takesCard = (planets) => planets >= CARD_LEAST && cardTold?.available !== false;
+export function onProfileCard(listener) {
+  cardListener = listener;
+  if (cardTold) listener(cardTold);
+}
+function tellCard(status) {
+  cardTold = status;
+  cardListener?.(status);
+}
+// The mode was switched off: the card's memory (about 150 MB for a thousand planets) is given back.
+export function closeProfileCard() {
+  cardLoad?.then((card) => card.close?.());
+  cardLoad = cardTold = null;
+}
+async function profileCard() {
+  cardLoad ??= (async () => {
+    try {
+      const model = await profileModel();
+      return await openGpuProfiles(await openProfileExports(model), model.data);
+    } catch (error) {
+      return { unavailable: error.message || 'The graphics card could not be used.' };
+    }
+  })();
+  const card = await cardLoad;
+  if (card.unavailable || card.lost) {
+    // A device lost since (sleep, a restarted driver) is opened again by the next request.
+    if (card.lost) cardLoad = null;
+    tellCard({ available: false, reason: card.unavailable || card.lost });
+    return null;
+  }
+  if (cardTold?.name !== card.name) tellCard({ available: true, name: card.name });
+  return card;
+}
+
+export async function fetchFields(rows, signal, onCard = false) {
+  if (onCard && rows.length >= CARD_LEAST) {
+    const card = await profileCard();
+    signal?.throwIfAborted();
+    if (card) {
+      let solved;
+      try {
+        solved = await card.solve(rows, { alive: () => !signal?.aborted });
+      } catch (error) {
+        // The card failed: the engines compute these planets, and the next request opens the card again.
+        cardLoad = null;
+        tellCard({ available: false, reason: error.message || 'The graphics card failed.' });
+      }
+      signal?.throwIfAborted();
+      if (solved) {
+        if (solved.left.length) {
+          const rest = await engineRecords(
+            solved.left.map((i) => rows[i]),
+            signal,
+          );
+          solved.left.forEach((i, j) =>
+            solved.records.set(rest.subarray(j * recordBytes, (j + 1) * recordBytes), i * recordBytes),
+          );
+        }
+        return unpackFields(solved.records.buffer, rows);
+      }
+    }
+  }
+  return unpackFields((await engineRecords(rows, signal)).buffer, rows);
 }
 
 function coordinates(p, mode) {
@@ -333,6 +419,79 @@ function sharedGrid(domains, support, mode) {
   return Float64Array.from(knots).sort();
 }
 
+// shellAt for coordinates asked in ascending order: the shell found for a planet at the coordinate before is where
+// the search for the next one starts, in place of a search through all its shells. ``low`` and ``high`` hold that
+// place for the solid part and for the envelope of each planet.
+function shellFrom(d, x, start, slot, i, low, high) {
+  if (x < d.left || x > d.right) return false;
+  const xs = d.x,
+    at = x === d.left ? xs[start] : x === d.right ? xs[999] : Math.max(xs[start], Math.min(xs[999], x * d.scale));
+  if (at < xs[start] || at > xs[999]) return false;
+  let left, right;
+  if (at === xs[start]) left = right = start;
+  else if (at === xs[999]) left = right = 999;
+  else {
+    const solid = start === 0 && at <= xs[499],
+      from = solid ? start : Math.max(start, 500),
+      stop = solid ? 500 : 1000;
+    let c = Math.max(from, solid ? low[i] : high[i]);
+    while (c < stop && xs[c] <= at) c++;
+    if (solid) low[i] = c;
+    else high[i] = c;
+    right = c;
+    if (right === stop) left = right = stop - 1;
+    else {
+      left = Math.max(from, right - 1);
+      if (xs[right] === xs[left]) left = right;
+    }
+  }
+  slot.left = left;
+  slot.right = right;
+  slot.t = left === right ? 0 : (at - xs[left]) / (xs[right] - xs[left]);
+  return true;
+}
+
+// The planets present at a coordinate in ascending order of their values, planets of equal value by their number:
+// the order a stable sort of the planets by value gives. From one coordinate to the next a field changes little, so
+// the order of the coordinate before is nearly the new one; it is repaired by insertion instead of sorted afresh.
+// ``order``: the present planets by number; ``trace.order`` and ``trace.count``: the order before, replaced.
+function sortFromBefore(trace, values, order, present, count) {
+  const sorted = trace.order;
+  // Planets that left are dropped; those that came are appended and find their place below.
+  let kept = 0;
+  for (let j = 0; j < trace.count; j++) {
+    const i = sorted[j];
+    if (present[i] === 1) {
+      sorted[kept++] = i;
+      present[i] = 2;
+    }
+  }
+  if (kept < count) for (let j = 0; j < count; j++) if (present[order[j]] === 1) sorted[kept++] = order[j];
+  for (let j = 0; j < count; j++) present[order[j]] = 1;
+  trace.count = count;
+  // More shifts than a fresh sort costs: the order has changed too much (it never does for smooth fields).
+  let budget = 24 * count + 1024;
+  for (let j = 1; j < count; j++) {
+    const i = sorted[j],
+      v = values[i];
+    let q = j - 1;
+    while (q >= 0) {
+      const o = sorted[q],
+        u = values[o];
+      if (u > v || (u === v && o > i)) sorted[q + 1] = o;
+      else break;
+      q--;
+    }
+    sorted[q + 1] = i;
+    budget -= j - 1 - q;
+    if (budget < 0) {
+      sorted.set(order.subarray(0, count));
+      sorted.subarray(0, count).sort((a, b) => values[a] - values[b]);
+      return;
+    }
+  }
+}
+
 // The five whole-planet fields share a native coordinate search, grid and
 // support weights. Optical depth has its own 500-node atmospheric domain.
 async function summarizeGrid(rows, mode, keys, checkpoint) {
@@ -359,29 +518,66 @@ async function summarizeGrid(rows, mode, keys, checkpoint) {
     values: new Float64Array(n),
     columns: profileColumns(x.length),
   }));
-  const order = new Uint32Array(n),
+  // Coordinates are taken by blocks. Within a block every planet is walked through the coordinates in turn (its
+  // shells and its fields are read in a row), then every coordinate is summarized from the block's values. Visiting
+  // all the planets at each coordinate instead made the processor fetch a few scattered numbers of each planet
+  // thousands of times.
+  const BLOCK = 64,
+    order = new Uint32Array(n),
+    present = new Uint8Array(BLOCK * n),
+    // where the search of each planet's shells stands, below and above its interface
+    low = new Uint32Array(n),
+    high = new Uint32Array(n),
     slot = {};
-  for (let k = 0; k < x.length; k++) {
-    if (k % 16 === 0) await checkpoint(k, x.length, start === 0 ? 'interior' : 'atmosphere');
-    let count = 0,
-      weight = 0;
+  for (const trace of traces) {
+    trace.order = new Uint32Array(n); // the planets at the coordinate before, by value
+    trace.count = 0;
+    trace.block = new Float64Array(BLOCK * n);
+  }
+  const blocks = traces.map((trace) => trace.block),
+    ys = traces.map((trace) => trace.ordinates.map((v) => v.y)),
+    scales = traces.map((trace) => Float64Array.from(trace.ordinates, (v) => v.scale));
+  for (let first = 0; first < x.length; first += BLOCK) {
+    const size = Math.min(BLOCK, x.length - first);
     for (let i = 0; i < n; i++) {
-      if (!shellAt(domains[i], x[k], start, slot)) continue;
-      order[count++] = i;
-      weight += weights[i];
-      for (const trace of traces) {
-        const v = trace.ordinates[i];
-        trace.values[i] = valueAtShell(v.y, start, slot) / v.scale;
+      const d = domains[i];
+      for (let j = 0; j < size; j++) {
+        const at = j * n + i;
+        if (!shellFrom(d, x[first + j], start, slot, i, low, high)) {
+          present[at] = 0;
+          continue;
+        }
+        present[at] = 1;
+        const { left, right, t } = slot;
+        for (let q = 0; q < blocks.length; q++) {
+          const y = ys[q][i],
+            v = y[left - start];
+          blocks[q][at] = (v + t * (y[right - start] - v)) / scales[q][i];
+        }
       }
     }
-    const indices = order.subarray(0, count);
-    for (const { columns, values } of traces) {
-      if (!count) {
-        for (const col of Object.values(columns)) col[k] = NaN;
-        continue;
+    for (let j = 0; j < size; j++) {
+      const k = first + j;
+      if (k % 16 === 0) await checkpoint(k, x.length, start === 0 ? 'interior' : 'atmosphere');
+      const here = present.subarray(j * n, (j + 1) * n);
+      let count = 0,
+        weight = 0;
+      for (let i = 0; i < n; i++) {
+        if (!here[i]) continue;
+        order[count++] = i;
+        weight += weights[i];
       }
-      indices.sort((a, b) => values[a] - values[b]);
-      storeColumn(columns, k, weightedProfileColumn(indices, weights, weight, values));
+      for (const trace of traces) {
+        const { columns } = trace;
+        if (!count) {
+          for (const col of Object.values(columns)) col[k] = NaN;
+          trace.count = 0;
+          continue;
+        }
+        const values = trace.block.subarray(j * n, (j + 1) * n);
+        sortFromBefore(trace, values, order, here, count);
+        storeColumn(columns, k, weightedProfileColumn(trace.order.subarray(0, count), weights, weight, values));
+      }
     }
   }
   const result = {};

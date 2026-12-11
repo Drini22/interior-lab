@@ -168,6 +168,53 @@ export function orderedIndices(col) {
   }
   return from;
 }
+// The same for double-precision values (the host stars): the order a stable comparator sort gives, equal values in
+// the order of their rows, by eight linear passes over the ordered IEEE bits. A comparator sort of the stars of a
+// system cost as much as drawing them on a graphics card.
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+export function orderedDoubles(col) {
+  const n = col.length;
+  let from = new Uint32Array(n),
+    to = new Uint32Array(n);
+  for (let i = 0; i < n; i++) from[i] = i;
+  const plain = () => from.sort((a, b) => col[a] - col[b]);
+  if (n < 512 || !LITTLE_ENDIAN) return plain();
+  const words = new Uint32Array(col.buffer, col.byteOffset, 2 * n),
+    keys = [new Uint32Array(n), new Uint32Array(n)]; // low and high halves, in unsigned order
+  for (let i = 0; i < n; i++) {
+    const x = col[i];
+    if (x !== x) return plain();
+    // Minus zero sorts as zero, as it compares.
+    const low = x === 0 ? 0 : words[2 * i],
+      high = x === 0 ? 0 : words[2 * i + 1];
+    if (high >>> 31) {
+      keys[0][i] = ~low >>> 0;
+      keys[1][i] = ~high >>> 0;
+    } else {
+      keys[0][i] = low;
+      keys[1][i] = (high | 0x80000000) >>> 0;
+    }
+  }
+  const offsets = new Uint32Array(256);
+  for (const key of keys)
+    for (let shift = 0; shift < 32; shift += 8) {
+      offsets.fill(0);
+      for (let i = 0; i < n; i++) offsets[(key[i] >>> shift) & 255]++;
+      if (offsets[(key[0] >>> shift) & 255] === n) continue; // every value has this digit
+      let sum = 0;
+      for (let j = 0; j < 256; j++) {
+        const count = offsets[j];
+        offsets[j] = sum;
+        sum += count;
+      }
+      for (let i = 0; i < n; i++) {
+        const idx = from[i];
+        to[offsets[(key[idx] >>> shift) & 255]++] = idx;
+      }
+      [from, to] = [to, from];
+    }
+  return from;
+}
 export const DISPLAY_DRAWS = 2100;
 export const HISTOGRAM_BINS = 28;
 export function sumWeightSquares(weights) {
@@ -187,17 +234,44 @@ export class Posterior {
     this.groups = new Uint8Array(this.n);
     this.total = 0;
     this.gasPercent = new Float32Array(this.n);
-    this.meanSums = variables.map(() => 0);
-    for (let i = 0, j = 0; i < this.n; i++, j += 8) {
-      if (!systemWeights) this.weights[i] = raw[j];
-      const w = this.weights[i];
-      this.total += w;
-      for (let v = 0; v < 7; v++) this.columns[v][i] = plotCoordinate(v, raw[j + v + 1]);
-      this.gasPercent[i] = 10 ** this.columns[3][i];
-      for (let v = 0; v < variables.length; v++)
-        this.meanSums[v] += w * (v === 3 ? this.gasPercent[i] : this.columns[v][i]);
-      this.groups[i] = raw[j + 3] < 0.01 ? 0 : raw[j + 3] < 0.05 ? 1 : 2;
+    // The arrays and the sums are held in variables of their own while the rows are read (the sums in the order and
+    // the precision they always had): through the object, every row looked each of them up again.
+    const n = this.n,
+      weights = this.weights,
+      [c0, c1, c2, c3, c4, c5, c6] = this.columns,
+      gasPercent = this.gasPercent,
+      groups = this.groups;
+    let total = 0,
+      s0 = 0,
+      s1 = 0,
+      s2 = 0,
+      s3 = 0,
+      s4 = 0,
+      s5 = 0,
+      s6 = 0;
+    for (let i = 0, j = 0; i < n; i++, j += 8) {
+      if (!systemWeights) weights[i] = raw[j];
+      const w = weights[i];
+      total += w;
+      c0[i] = plotCoordinate(0, raw[j + 1]);
+      c1[i] = plotCoordinate(1, raw[j + 2]);
+      c2[i] = plotCoordinate(2, raw[j + 3]);
+      c3[i] = plotCoordinate(3, raw[j + 4]);
+      c4[i] = raw[j + 5];
+      c5[i] = raw[j + 6];
+      c6[i] = raw[j + 7];
+      gasPercent[i] = 10 ** c3[i];
+      s0 += w * c0[i];
+      s1 += w * c1[i];
+      s2 += w * c2[i];
+      s3 += w * gasPercent[i];
+      s4 += w * c4[i];
+      s5 += w * c5[i];
+      s6 += w * c6[i];
+      groups[i] = raw[j + 3] < 0.01 ? 0 : raw[j + 3] < 0.05 ? 1 : 2;
     }
+    this.total = total;
+    this.meanSums = [s0, s1, s2, s3, s4, s5, s6];
     this.order = [];
     this.limits = [];
     this.cloud = cloudSize ? this.resample(cloudSize) : [];

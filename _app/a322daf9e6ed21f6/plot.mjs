@@ -942,5 +942,7 @@ export class PairPlot {
     const description = descriptions.join('. ');
     if (cv.getAttribute('aria-description') !== description)
       cv.setAttribute('aria-description', description);
+    // The composition triangle of the same planet shows the same draws in the same frame.
+    this.companion?.paint();
   }
 }

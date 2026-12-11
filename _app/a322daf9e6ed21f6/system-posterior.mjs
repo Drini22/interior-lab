@@ -1,8 +1,8 @@
 // Importance sampling for an entire system, conditional on one shared physical host per star index.
 import { SEED } from './engine.mjs';
-import { DISPLAY_DRAWS, HISTOGRAM_BINS, Posterior } from './posterior.mjs';
+import { DISPLAY_DRAWS, HISTOGRAM_BINS, Posterior, orderedDoubles } from './posterior.mjs';
 import { pairMoments } from './correlations.mjs';
-import { summarizeIndexed } from './parallel-summary.mjs';
+import { sharedSummary, summarizeIndexed } from './parallel-summary.mjs';
 import { sampleSelectedProfiles } from './profile-draws.mjs';
 
 export const systemBudgets = { explore: 8192, refine: 24576, atlas: 52710 };
@@ -35,18 +35,23 @@ function conditionalUniform(key, star, slot, seed) {
     2 ** 52
   );
 }
-export function prepareSystem(engine, members) {
+// The planets of a system in the order of their keys, once their measurements are known to belong together.
+export function orderedMembers(members) {
   if (!members.length || new Set(members.map((p) => planetKey(p.key))).size !== members.length)
     throw Error('Expected distinct planet identifiers.');
   const first = members[0].obs;
-  return [...members]
-    .sort((a, b) => (a.key < b.key ? -1 : 1))
-    .map((p) => {
-      if (p.obs.length !== 30 || !p.obs.subarray(0, 24).every((v, i) => v === first[i]))
-        throw Error('All planets must use the same stellar measurements.');
-      engine.calibrate(p.obs);
-      return { ...p, stream: planetKey(p.key), proposal: engine.proposal() };
-    });
+  for (const p of members)
+    if (p.obs.length !== 30 || !p.obs.subarray(0, 24).every((v, i) => v === first[i]))
+      throw Error('All planets must use the same stellar measurements.');
+  return [...members].sort((a, b) => (a.key < b.key ? -1 : 1));
+}
+// ``proposals``: the proposal of each planet of ``orderedMembers``, when it was fitted elsewhere (the scouts shared by
+// the sampling workers); otherwise the engine fits each one here.
+export function prepareSystem(engine, members, proposals = null) {
+  return orderedMembers(members).map((p, i) => {
+    if (!proposals) engine.calibrate(p.obs);
+    return { ...p, stream: planetKey(p.key), proposal: proposals ? proposals[i] : engine.proposal() };
+  });
 }
 
 // The sampler returns every positive pre-retention likelihood/proposal weight. Invalid
@@ -133,7 +138,8 @@ export function summarizeHost(columns, order, weights, total, base, moments = tr
 }
 
 export class SystemEnsemble {
-  constructor(blocks, members, solarInJupiter, draws = systemProposals, seed = SEED) {
+  // ``summarized`` false leaves the summary of all draws (``base``) to the caller: see ``shared``.
+  constructor(blocks, members, solarInJupiter, draws = systemProposals, seed = SEED, summarized = true) {
     this.members = members;
     this.draws = draws;
     this.seed = seed;
@@ -168,6 +174,14 @@ export class SystemEnsemble {
       total = 0,
       squares = 0;
     for (const block of blocks) {
+      // The arrays of each planet looked up once per block, and its seven coordinates copied one by one: a view made
+      // for every row of every planet was a third of the time of the whole summary.
+      const planets = members.map(({ key }) => ({
+        ids: this.drawIds[key],
+        rows: raw[key],
+        from: block.planets[key].ids,
+        values: block.planets[key].values,
+      }));
       for (let i = 0; i < block.stars; i++) {
         if (!Number.isFinite(block.logWeights[i])) continue;
         const star = block.first + i,
@@ -177,18 +191,17 @@ export class SystemEnsemble {
         this.stellarWeight[h] = w;
         total += w;
         squares += w * w;
-        this.host.forEach(
-          (col, j) => (col[h] = block.hosts[6 * i + j] / (j === 0 ? solarInJupiter : 1)),
-        );
+        for (let j = 0; j < this.host.length; j++)
+          this.host[j][h] = block.hosts[6 * i + j] / (j === 0 ? solarInJupiter : 1);
         for (let k = 0; k < tuplesPerStar; k++) {
           const source = i * tuplesPerStar + k,
             row = h * tuplesPerStar + k;
           this.ids[row] = star * tuplesPerStar + k;
           this.weight[row] = w / tuplesPerStar;
-          for (const { key } of members) {
-            const p = block.planets[key];
-            this.drawIds[key][row] = p.ids[source];
-            raw[key].set(p.values.subarray(source * 7, source * 7 + 7), row * 8 + 1);
+          for (let m = 0; m < planets.length; m++) {
+            const { ids, rows, from, values } = planets[m];
+            ids[row] = from[source];
+            for (let v = 0, to = row * 8 + 1, at = source * 7; v < 7; v++) rows[to + v] = values[at + v];
           }
         }
         h++;
@@ -196,9 +209,7 @@ export class SystemEnsemble {
     }
     this.logEvidence = total ? maxLog + Math.log(total / this.stars) : -Infinity;
     this.stellarEss = squares ? (total * total) / squares : 0;
-    this.hostOrders = this.host.map((col) =>
-      Uint32Array.from(col, (_, i) => i).sort((a, b) => col[a] - col[b]),
-    );
+    this.hostOrders = this.host.map(orderedDoubles);
     const peers = {};
     for (const { key } of members) {
       this.data[key] = new Posterior(raw[key], 0, this.weight);
@@ -219,7 +230,27 @@ export class SystemEnsemble {
       });
       this.clouds[key] = points;
     }
-    this.base = this.summarize([], null);
+    if (summarized) this.base = this.summarize([], null);
+  }
+  // The ensemble with the summary of all its draws shared between the open sampling workers: each quantity of each
+  // planet is sorted, measured and binned by one of them (``sharedSummary``), where the constructor does it all on its
+  // own thread, which was most of a run on a graphics card. The same functions on the same numbers.
+  static async shared(lanes, blocks, members, solarInJupiter, draws = systemProposals, seed = SEED) {
+    const system = new SystemEnsemble(blocks, members, solarInJupiter, draws, seed, false),
+      parts = await Promise.all(
+        members.map(({ key }, m) => sharedSummary(system.data[key], lanes, m * system.data[key].columns.length)),
+      );
+    system.base = {
+      members: Object.fromEntries(members.map(({ key }, m) => [key, parts[m]])),
+      ...summarizeHost(
+        system.host,
+        system.hostOrders,
+        system.stellarWeight,
+        system.data[members[0].key].total,
+        null,
+      ),
+    };
+    return system;
   }
   index(id) {
     if (!Number.isSafeInteger(id) || id < 0 || id >= this.stars * tuplesPerStar)

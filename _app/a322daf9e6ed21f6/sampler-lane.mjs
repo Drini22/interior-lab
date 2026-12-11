@@ -21,6 +21,8 @@ self.onmessage = async ({ data: { seq, op, args } }) => {
     else if (op === 'cloud')
       transfers = value.flatMap((p) => (p.ids ? [p.raw.buffer, p.ids.buffer] : [p.raw.buffer]));
     else if (op === 'hostWeights') transfers = value.map((p) => p.totals.buffer);
+    else if (op === 'scout') transfers = [value.buffer];
+    else if (op === 'column') transfers = [value.order.buffer, value.hist.buffer];
     else if (op === 'profileRows')
       transfers = value.flatMap((p) => [
         p.inputs.buffer,

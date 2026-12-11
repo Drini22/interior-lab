@@ -70,9 +70,12 @@ export class OriginalComparison {
     this.paint();
     this.status('');
   }
-  configure(system, reference, budget, constants, valid) {
+  // ``gpu``: the run of the current measurements samples on the graphics card; the original ones do the same, so that
+  // the two outlines differ by the measurements only.
+  configure(system, reference, budget, constants, valid, gpu = false) {
     const differentSystem = system.id !== this.reference?.id;
-    const differentBudget = budget !== this.budget;
+    const differentBudget = budget !== this.budget || gpu !== this.gpu;
+    this.gpu = gpu;
     const matching =
       reference?.members.length === system.members.length &&
       system.members.every((p, i) => p.key === reference.members[i].key);
@@ -117,6 +120,7 @@ export class OriginalComparison {
       original.onmessage = ({ data: p }) => {
         if (this.worker !== original) return;
         if (p.type === 'comparison-bins') return this.receive('original', p);
+        if (p.type === 'gpu-status') return; // a card that failed here fell back to the workers for this run
         if (p.error) return this.fail(p.error);
         if (p.type === 'sampling-progress') {
           this.status('Sampling original measurements…', {
@@ -143,6 +147,7 @@ export class OriginalComparison {
         id: 1,
         member: members[0].key,
         budget: this.budget,
+        gpu: this.gpu,
         view: initialView,
         solarInJupiter: this.constants.MSUN_MJUP,
         ...(rows.length === 1 ? { obs: rows[0].obs } : { members: rows }),
