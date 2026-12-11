@@ -94,6 +94,11 @@ export class CpuActivity {
     );
     this.schedule();
   }
+  // Graphics-card mode is on: sampling is reported as the card's.
+  mode(card) {
+    this.card = card;
+    this.schedule();
+  }
   clearMetrics() {
     for (const id of [
       'stars',
@@ -119,8 +124,14 @@ export class CpuActivity {
         ['retained-count', packet.base?.count ?? packet.retained],
         ['lane-count', packet.workers],
       ])
-        if (Number.isFinite(value)) write($(id), count(value));
+        if (id === 'lane-count' && packet.card) continue;
+        else if (Number.isFinite(value)) write($(id), count(value));
         else if (packet.type === 'sampling-progress') write($(id), '—');
+      // A run on the graphics card names the card where a run on the processor counts its workers.
+      if (packet.card !== undefined) {
+        write($('lane-label'), packet.card ? 'Sampled on' : 'Sampling workers');
+        if (packet.card) write($('lane-count'), packet.card);
+      }
       if (Number.isFinite(packet.ms)) write($('latency'), count(packet.ms) + ' ms');
       if (!packet.summarizing && this.goal) {
         const done = this.fixed ? packet.stars : packet.ess;
@@ -137,7 +148,7 @@ export class CpuActivity {
       }
       if (packet.summarizing) detail = count(packet.stars) + ' host stars sampled';
     }
-    const job = { state, label, detail, fraction };
+    const job = { state, label, detail, fraction, card: packet?.card ? true : packet?.card === null ? false : this.jobs.get('sampling')?.card };
     meter($('sampling-progress'), job);
     write($('sampling-work'), detail);
     $('sampling-work').hidden = !detail;
@@ -154,7 +165,9 @@ export class CpuActivity {
         const work = p.progress[key],
           error = p.errors[key] || p.errors.base;
         if (error) job = { state: 'error', label: 'Profiles unavailable', detail: error };
-        else if (work) job = profileStep(work);
+        // The profile worker says who computes the batch in hand: the card in graphics-card mode, unless the batch
+        // is small or the card unusable. The draws of the profiles and their bands are the processor's work.
+        else if (work) job = { ...profileStep(work), card: !!work.card };
         else if (!p.ready) job = { state: 'waiting', label: 'Waiting for sampling' };
         else if (key === 'selected' && p.dragging) job = { state: 'waiting', label: 'Brush preview' };
         else if (result && !result.preview)
@@ -210,7 +223,10 @@ export class CpuActivity {
     const lead = this.jobs.get(key);
     const subject = ['base', 'selected', 'inspected'].includes(key) ? this.member : this.system;
     $('cpu-activity').dataset.state = lead?.state ?? 'ready';
-    write($('cpu-task'), lead ? (active.length ? 'CPU · ' : '') + lead.label : 'CPU idle');
+    // In graphics-card mode the sampling of a run is the card's work (unless the run says otherwise: one planet
+    // followed by a knob stays with the workers), and so is the model of the profiles.
+    const unit = (key === 'sampling' ? (lead?.card ?? this.card) : lead?.card) ? 'GPU' : 'CPU';
+    write($('cpu-task'), lead ? (active.length ? unit + ' · ' : '') + lead.label : (this.card ? 'GPU' : 'CPU') + ' idle');
     const scope = key === 'selected' ? 'selection' : '';
     const extra = active.length > 1 ? '+' + (active.length - 1) + ' more' : '';
     const detail =

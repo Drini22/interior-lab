@@ -7,6 +7,7 @@ export const singleBudgets = {
   atlas: { target: 771909, cap: 52710, minStars: 1024 },
 };
 export const SEED = 0x6a09e667f3bcc909n;
+export const SCOUT_STARS = 80; // the stars of the scout that fits a planet's proposal
 
 export async function loadAsset(path, binary = false) {
   const response = await fetch(new URL(path, import.meta.url));
@@ -67,6 +68,14 @@ export async function openEngine(manifest, weights, moduleBytes) {
     forward: (features, scout = false) =>
       using(Float32Array.from(features), (p) => w.forward(p, Number(scout))),
     calibrate: (obs) => using(Float64Array.from(obs), (p) => w.calibrate(p)),
+    // The scout of ``calibrate`` by ranges of its SCOUT_STARS stars, so that several workers share it: four numbers
+    // per supported draw. ``calibrateFrom`` fits the proposal to the rows of all ranges, in the order of the stars.
+    scout(obs, first, stars) {
+      const n = using(Float64Array.from(obs), (p) => w.scout(p, first, stars));
+      return new Float64Array(w.memory.buffer, w.scout_rows(), 4 * n).slice();
+    },
+    calibrateFrom: (obs, rows) =>
+      using(Float64Array.from(obs), (o) => using(rows, (r) => w.calibrate_from(o, r, rows.length / 4))),
     proposal() {
       const count = w.proposal_len(),
         ptr = w.allocate(count * 4);
@@ -99,6 +108,20 @@ export async function openEngine(manifest, weights, moduleBytes) {
     },
     sample(first, stars, draws = SINGLE_DRAWS, seed = SEED) {
       return sampled(w.sample(first, stars, draws, seed));
+    },
+    // Replays of draws retained by the graphics card: a draw just inside a bound there may be just outside here.
+    lenient: (flag) => w.set_lenient(Number(!!flag)),
+    // Twelve single-precision numbers per star for the sampler on the graphics card.
+    starTable(obs, hosts) {
+      const stars = hosts.length / 6,
+        bytes = stars * 12 * Float32Array.BYTES_PER_ELEMENT,
+        out = w.allocate(bytes);
+      try {
+        using(obs, (o) => using(hosts, (h) => w.star_table(o, h, stars, out)));
+        return new Float32Array(w.memory.buffer, out, stars * 12).slice();
+      } finally {
+        w.release(out, bytes);
+      }
     },
     hosts(obs, first, stars, seed = SEED) {
       if (!stars) return new Float64Array();

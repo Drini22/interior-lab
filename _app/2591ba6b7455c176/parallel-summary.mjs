@@ -1,4 +1,11 @@
-import { DISPLAY_DRAWS, HISTOGRAM_BINS, paddedDomain, selectedRows, variables } from './posterior.mjs';
+import {
+  DISPLAY_DRAWS,
+  HISTOGRAM_BINS,
+  Posterior,
+  paddedDomain,
+  selectedRows,
+  variables,
+} from './posterior.mjs';
 import { pairMoments, poolMoments } from './correlations.mjs';
 // A float32 coordinate has a finite ordered set of values. Each CDF question is answered
 // independently in every shard. The smallest value whose summed weight reaches p is the
@@ -164,6 +171,51 @@ export async function pooledCloud(lanes, metadata, check, drawIds = null) {
 
 export function indexedSummary(d, filters, brush, base = null) {
   return summarizeIndexed(d, d.selection(filters, brush), base);
+}
+
+// The summary of all draws of a small run costs more than drawing them, and most of it is one quantity at a time: its
+// sorted order, its percentiles and limits, its histogram. ``columnSummary`` is that part for one quantity;
+// ``sharedSummary`` gives one quantity to each open worker and computes the correlation moments meanwhile. The same
+// functions on the same numbers: the result, and the sorted orders left in ``d``, are those of ``indexedSummary``.
+const BASE_LEVELS = [0.0025, 0.16, 0.5, 0.84, 0.9975];
+export const SHARED_ROWS = 8192; // below, the messages cost more than the sorting
+export function columnSummary({ v, column, weights, groups, total }) {
+  const d = Object.assign(Object.create(Posterior.prototype), {
+    n: column.length,
+    weights,
+    groups,
+    total,
+    columns: [],
+    order: [],
+  });
+  d.columns[v] = column;
+  const q = d.quantiles(v, BASE_LEVELS, null, total),
+    limits = paddedDomain(v, q[0], q.at(-1));
+  return {
+    order: d.order[v],
+    quantiles: q.slice(1, 4),
+    limits,
+    hist: d.histogram(v, HISTOGRAM_BINS, null, limits),
+  };
+}
+// ``shift``: several posteriors summarized at once (the planets of a system) start at different workers.
+export async function sharedSummary(d, lanes, shift = 0) {
+  if (lanes.length < 2 || d.n < SHARED_ROWS || !d.total) return indexedSummary(d, [], null);
+  const { weights, groups, total } = d;
+  const parts = variables.map((_, v) =>
+    lanes[(shift + v) % lanes.length]('column', { v, column: d.columns[v], weights, groups, total }),
+  );
+  const moments = pairMoments(d.columns, weights),
+    columns = await Promise.all(parts);
+  columns.forEach((part, v) => (d.order[v] = part.order));
+  d.limits = columns.map((part) => part.limits);
+  return {
+    ...compactSelection(d.selection([], null), total),
+    moments,
+    limits: d.limits,
+    quantiles: columns.map((part) => part.quantiles),
+    hist: columns.map((part) => part.hist),
+  };
 }
 
 // ``shown`` (a selection inside known limits only): the percentiles and the correlation moments are left out

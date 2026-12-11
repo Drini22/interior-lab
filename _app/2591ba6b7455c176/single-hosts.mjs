@@ -1,4 +1,5 @@
 import { SINGLE_DRAWS } from './engine.mjs';
+import { orderedDoubles } from './posterior.mjs';
 import { summarizeHost, hostFields } from './system-posterior.mjs';
 
 export const hostForDraw = (id) => Math.floor(id / SINGLE_DRAWS);
@@ -43,13 +44,30 @@ export function retainedHostWeights(stars, ids, weights, mask, rows = null) {
   for (let k = 0; k < rows.length; k++) result[hostForDraw(ids[rows[k]])] += weights[rows[k]];
   return result;
 }
+// The host stars depend on the stellar measurements alone (the first 24 values): the runs that follow a knob of the
+// planet draw the same stars again and again. The last few tables of an engine are kept; the sorted orders are handed
+// out as copies, because the sampler gives them away with its answer.
+const KEPT = 6,
+  catalogues = new WeakMap();
 export function hostCatalogue(engine, obs, stars, solarInJupiter, weights) {
-  const raw = engine.hosts(obs, 0, stars);
-  const columns = hostFields.map((_, j) =>
-    Float64Array.from({ length: stars }, (_, i) => raw[i * 6 + j] / (j === 0 ? solarInJupiter : 1)),
+  const kept = catalogues.get(engine) ?? catalogues.set(engine, []).get(engine);
+  let entry = kept.find(
+    (e) => e.stars === stars && e.unit === solarInJupiter && e.stellar.every((v, i) => v === obs[i]),
   );
-  const order = columns.map((col) => Uint32Array.from(col, (_, i) => i).sort((a, b) => col[a] - col[b]));
-  return { columns, order, weights };
+  if (!entry) {
+    const raw = engine.hosts(obs, 0, stars);
+    const columns = hostFields.map((_, j) => {
+      const column = new Float64Array(stars),
+        unit = j === 0 ? solarInJupiter : 1;
+      for (let i = 0; i < stars; i++) column[i] = raw[i * 6 + j] / unit;
+      return column;
+    });
+    const order = columns.map(orderedDoubles);
+    entry = { stars, unit: solarInJupiter, stellar: Array.from({ length: 24 }, (_, i) => obs[i]), columns, order };
+    kept.unshift(entry);
+    kept.length = Math.min(kept.length, KEPT);
+  }
+  return { columns: entry.columns, order: entry.order.map((o) => o.slice()), weights };
 }
 export function singleSystemSummary(catalogue, key, planet, weights, base, moments = true) {
   let total = 0;

@@ -44,6 +44,14 @@
                 </select>
               </div>
               <p class="activity-policy" id="budget-description"></p>
+              <div class="activity-budget">
+                <span id="gpu-label">Graphics card</span>
+                <label class="setting-switch" title="Sample on the graphics card">
+                  <input id="gpu-switch" type="checkbox" role="switch" aria-labelledby="gpu-label" aria-describedby="gpu-description" disabled />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <p class="activity-policy" id="gpu-description">Checking for WebGPU…</p>
               <section class="activity-section" aria-labelledby="sampling-heading">
                 <div class="activity-heading"><h3 id="sampling-heading">Posterior sampling</h3><span id="run-state" role="status">Starting</span></div>
                 <progress id="sampling-progress" aria-label="Posterior sampling progress" max="1" hidden></progress>
@@ -53,8 +61,8 @@
                   <div><dt>Effective host stars</dt><dd id="host-ess">—</dd></div>
                   <div><dt>Retained draws</dt><dd id="retained-count">—</dd></div>
                   <div><dt id="ess-label">Effective retained draws</dt><dd id="ess">—</dd></div>
-                  <div><dt>Sampling workers</dt><dd id="lane-count">—</dd></div>
-                  <div><dt>Sampling time</dt><dd id="latency">—</dd></div>
+                  <div><dt id="lane-label">Sampling workers</dt><dd id="lane-count">—</dd></div>
+                  <div><dt>Sampler time</dt><dd id="latency">—</dd></div>
                   <div><dt>Posterior ready</dt><dd id="chart-time">—</dd></div>
                 </dl>
               </section>
